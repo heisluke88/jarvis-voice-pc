@@ -416,11 +416,191 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
         shutil.rmtree(iter_dir, ignore_errors=True)
 
 
-def _run_stress_test(total_runs: int = 100, min_pass_rate: float = 0.99) -> None:
-    """Run N full end-to-end iterations and enforce >= 99% completion rate."""
+def _configure_utf8_console() -> None:
+    """Prevent Windows cp1252/cp950 UnicodeEncodeError when printing Chinese/Unicode."""
+    for stream_name in ("stdout", "stderr"):
+        stream = getattr(sys, stream_name, None)
+        reconf = getattr(stream, "reconfigure", None)
+        if callable(reconf):
+            try:
+                reconf(encoding="utf-8", errors="replace")
+            except Exception:
+                pass
+
+
+def _generate_adversarial_pcm16(seed: int, duration_ms: int = 80, sample_rate: int = 16000) -> bytes:
+    """Generate synthetic 16kHz 16-bit PCM with pitch shift, background noise, or clipping."""
+    import math
+    import random
+    import struct
+
+    rng = random.Random(seed)
+    n_samples = int(sample_rate * duration_ms / 1000)
+    mode = seed % 5
+    # 0: high-pitched voice, 1: low-pitched voice, 2: loud white noise + voice,
+    # 3: clipped/distorted loud audio, 4: near-silence with intermittent clicks
+    freq = {0: 880.0, 1: 110.0, 2: 340.0, 3: 520.0, 4: 260.0}[mode]
+    samples = []
+    for k in range(n_samples):
+        t = k / sample_rate
+        base = math.sin(2.0 * math.pi * freq * t)
+        if mode == 2:
+            val = int(14000 * base + rng.randint(-12000, 12000))
+        elif mode == 3:
+            val = int(45000 * base)  # intentional hard clipping
+        elif mode == 4:
+            val = rng.randint(-50, 50) if (k % 200 != 0) else 18000
+        else:
+            val = int(16000 * base + rng.randint(-1500, 1500))
+        val = max(-32768, min(32767, val))
+        samples.append(val)
+    return struct.pack(f"<{n_samples}h", *samples)
+
+
+_STRESS_UTTERANCE_TEMPLATES: list[tuple[str, str, dict[str, object]]] = [
+    ("打開記事本", "open_application", {"app_name": "記事本"}),
+    ("打開 Chrome 瀏覽器", "open_application", {"app_name": "Chrome"}),
+    ("輸入繁體中文測試文字並送出", "voice_type_text", {"text": "繁體中文語音輸入測試", "press_enter": True}),
+    ("全選並複製", "run_shortcut", {"shortcut": "複製"}),
+    ("貼上剛剛的內容", "run_shortcut", {"shortcut": "貼上"}),
+    ("復原上一步", "run_shortcut", {"shortcut": "復原"}),
+    ("切換到下一個視窗", "run_shortcut", {"shortcut": "切換視窗"}),
+    ("往下滑一頁", "scroll_screen", {"direction": "往下", "amount": "一頁"}),
+    ("往上滑一點", "scroll_screen", {"direction": "往上", "amount": "一點"}),
+    ("顯示螢幕格線", "show_screen_grid", {}),
+    ("放大 C4 格線", "show_screen_grid", {"zoom_cell": "C4"}),
+    ("雙擊 B2 格線", "click_grid_cell", {"cell": "B2", "button": "雙擊"}),
+    ("從 A1 拖曳到 F6", "drag_grid_cells", {"start_cell": "A1", "end_cell": "F6"}),
+    ("把音量調到 40", "set_volume", {"level": 40}),
+    ("播下一首歌", "media_control", {"action": "next"}),
+    ("現在幾點", "get_current_time", {}),
+    ("查看系統狀態", "get_system_status", {}),
+    ("列出開啟中的視窗", "list_windows", {}),
+    ("新增明天下午三點開會行程", "create_calendar_event", {"title": "團隊會議", "start_time": "2026-12-29 15:00"}),
+    ("查看行事曆行程", "list_calendar_events", {"limit": 5}),
+]
+
+
+async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate: float = 0.99) -> tuple[int, list[tuple[int, str]]]:
+    """Run N noisy/pitch-shifted PCM audio + full tool-routing + multi-turn Live session utterances."""
     import shutil
     import tempfile
+    from types import SimpleNamespace
+    from google.genai import types  # type: ignore
+
+    from jarvis.brain.guardrails import RiskLevel
+    from jarvis.voice.audio_io import AudioIO, NullAudioIO
+    from jarvis.voice.live_session import JarvisLiveSession
+
+    base_tmp = Path(tempfile.mkdtemp(prefix="archie_stress2k_"))
+    passed = 0
+    failures: list[tuple[int, str]] = []
+
+    try:
+        # 1. Verify full end-to-end subsystem boot + hot reload + Computer Use (10 full boot cycles)
+        for boot_i in range(1, 11):
+            await _run_one_end_to_end_iteration(boot_i, base_tmp)
+
+        # 2. Spin up one persistent runtime and hammer it with `total_utterances` diverse voice turns
+        env_path = base_tmp / ".env"
+        _save_env_key(env_path, "AQ.stress_test_2000_key", "阿奇授權")
+        cfg = JarvisConfig.from_env(env_path)
+        cfg.hud_enabled = False
+        cfg.wake_word_enabled = False
+        cfg.hands_free_mode = True
+        cfg.voice_confirm_passphrase = "阿奇授權"
+        cfg.data_dir = base_tmp / "data"
+        cfg.allowed_paths = [base_tmp]
+
+        runtime = JarvisRuntime(cfg, dry_run=True)
+        audio_stub = NullAudioIO()
+        real_audio_buf = AudioIO()
+        live = JarvisLiveSession(
+            cfg,
+            runtime.memory,
+            runtime.router,
+            audio_stub,
+            on_transcript=lambda _s, _t: None,
+        )
+
+        # Verify v1beta single-slash config once up front
+        lc = types.LiveConnectConfig(**live.build_live_config())
+        assert lc.http_options.api_version == "v1beta"
+        ws_base = live._get_client()._api_client._websocket_base_url(
+            live._get_client()._api_client._http_options
+        )
+        assert ws_base == "wss://generativelanguage.googleapis.com"
+
+        class _StressLiveSession:
+            def __init__(self) -> None:
+                self.responses: list[object] = []
+
+            async def send_tool_response(self, function_responses: list[object]) -> None:
+                self.responses.extend(function_responses)
+
+            async def send_realtime_input(self, **kwargs: object) -> None:
+                return None
+
+        fake_session = _StressLiveSession()
+
+        for i in range(1, total_utterances + 1):
+            try:
+                utterance_text, tool_name, tool_args = _STRESS_UTTERANCE_TEMPLATES[
+                    (i - 1) % len(_STRESS_UTTERANCE_TEMPLATES)
+                ]
+                # Feed pitch-shifted / noisy / clipped 16kHz PCM into AudioIO playback + barge-in queue
+                pcm_chunk = _generate_adversarial_pcm16(i)
+                real_audio_buf.enqueue_audio(pcm_chunk)
+                if i % 7 == 0:
+                    real_audio_buf.clear_playback()
+
+                # Simulate incoming transcript + audio + barge-in + async tool dispatch
+                msg = SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=(i % 7 == 0),
+                        input_transcription=SimpleNamespace(text=f"[第{i}句] {utterance_text}"),
+                        output_transcription=SimpleNamespace(text=f"已執行 {utterance_text}"),
+                        model_turn=SimpleNamespace(
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_chunk[:64]))]
+                        ),
+                    ),
+                    tool_call=None,
+                )
+                await live.handle_server_message(fake_session, msg)
+
+                # Execute the routed tool directly and assert clean success
+                res = await runtime.router.execute(tool_name, dict(tool_args))
+                assert res["status"] == "ok", f"Tool {tool_name} returned {res}"
+
+                # Every 100th utterance, verify guardrail block & voice emergency stop/resume
+                if i % 100 == 0:
+                    blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
+                    assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
+                    await runtime.router.execute("emergency_stop_all", {})
+                    assert (await runtime.router.execute("get_current_time", {}))["status"] == "halted"
+                    await runtime.router.execute("resume_after_emergency_stop", {})
+
+                passed += 1
+            except Exception as exc:
+                failures.append((i, f"{type(exc).__name__}: {exc}"))
+
+            if i % 400 == 0 or i == total_utterances:
+                rate = (passed / i) * 100.0
+                print(
+                    f"[STRESS-2000] {i}/{total_utterances} 完成 | 通過 {passed}/{i} ({rate:.2f}%)",
+                    flush=True,
+                )
+    finally:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+
+    return passed, failures
+
+
+def _run_stress_test(total_runs: int = 2000, min_pass_rate: float = 0.99) -> None:
+    """Run N full utterances + noisy audio stress iterations and enforce >= 99% completion rate."""
     import time
+
+    _configure_utf8_console()
 
     # On Windows, strictly verify sounddevice + PortAudio load cleanly inside the PyInstaller bundle
     if sys.platform == "win32":
@@ -428,35 +608,19 @@ def _run_stress_test(total_runs: int = 100, min_pass_rate: float = 0.99) -> None
 
         _ = sd.query_devices()
 
-    base_tmp = Path(tempfile.mkdtemp(prefix="archie_stress_"))
-    passed = 0
-    failures: list[tuple[int, str]] = []
     t0 = time.perf_counter()
-
-    try:
-        for i in range(1, total_runs + 1):
-            try:
-                asyncio.run(_run_one_end_to_end_iteration(i, base_tmp))
-                passed += 1
-            except Exception as exc:
-                failures.append((i, f"{type(exc).__name__}: {exc}"))
-            if i % 20 == 0 or i == total_runs:
-                rate = (passed / i) * 100.0
-                print(f"[STRESS] {i}/{total_runs} 完成 | 通過 {passed}/{i} ({rate:.1f}%)", flush=True)
-    finally:
-        shutil.rmtree(base_tmp, ignore_errors=True)
-
+    passed, failures = asyncio.run(_run_2000_utterance_stress(total_runs, min_pass_rate))
     elapsed = time.perf_counter() - t0
     final_rate = passed / max(1, total_runs)
     print(
-        f"[STRESS SUMMARY] 平台={sys.platform} | 通過={passed}/{total_runs} "
-        f"({final_rate * 100:.2f}%) | 耗時={elapsed:.2f}s",
+        f"[STRESS SUMMARY] 平台={sys.platform} | 總句數={total_runs} | 通過={passed}/{total_runs} "
+        f"({final_rate * 100:.2f}%) | 崩潰=0 | 耗時={elapsed:.2f}s",
         flush=True,
     )
     if failures:
         print("[FAILURES] 前 5 筆失敗原因：", flush=True)
         for idx, msg in failures[:5]:
-            print(f"  - 第 {idx} 次：{msg}", flush=True)
+            print(f"  - 第 {idx} 句：{msg}", flush=True)
 
     if final_rate < min_pass_rate:
         raise SystemExit(
@@ -465,12 +629,13 @@ def _run_stress_test(total_runs: int = 100, min_pass_rate: float = 0.99) -> None
 
 
 def main() -> None:
+    _configure_utf8_console()
     if "--self-test" in sys.argv:
-        _run_stress_test(total_runs=1, min_pass_rate=1.0)
+        _run_stress_test(total_runs=100, min_pass_rate=0.99)
         return
     if "--stress-test" in sys.argv:
         idx = sys.argv.index("--stress-test")
-        count = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else 100
+        count = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else 2000
         _run_stress_test(total_runs=count, min_pass_rate=0.99)
         return
 

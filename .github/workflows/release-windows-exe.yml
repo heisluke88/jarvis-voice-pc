@@ -51,10 +51,10 @@ jobs:
             --hidden-import pynput.mouse._win32 `
             archie_exe_entry.py
 
-      - name: Stress-test compiled Windows EXE (100 runs, >=99% required)
+      - name: Stress-test compiled Windows EXE (2000 utterances, >=99% required)
         working-directory: jarvis_brain
         run: |
-          .\dist\ArchieFullControl-v1.4.exe --stress-test 100
+          .\dist\ArchieFullControl-v1.4.exe --stress-test 2000
 
       - name: Publish latest Windows EXE release
         env:
