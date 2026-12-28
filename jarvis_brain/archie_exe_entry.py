@@ -481,8 +481,49 @@ _STRESS_UTTERANCE_TEMPLATES: list[tuple[str, str, dict[str, object]]] = [
 ]
 
 
-async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate: float = 0.99) -> tuple[int, list[tuple[int, str]]]:
-    """Run N noisy/pitch-shifted PCM audio + full tool-routing + multi-turn Live session utterances."""
+_FREEFORM_OPENERS = [
+    "", "欸", "阿奇", "幫我一下", "不好意思", "對了", "欸等等", "哈囉阿奇", "麻煩你", "順便",
+]
+_FREEFORM_CHAT_TOPICS = [
+    "今天晚上吃什麼比較好", "台北明天會下雨嗎", "幫我解釋一下什麼是量子電腦",
+    "我剛剛講到哪裡了", "講個簡短冷笑話", "幫我算 384 乘以 27 是多少",
+    "最近有什麼好看的電影", "寫一段三句話的道歉訊息", "你聽得到我講話嗎",
+    "現在精神不太好有什麼提神建議", "幫我想三個專案名稱", "把這句翻成英文：我們明天三點開會",
+    "我剛剛是不是有叫你記一個路徑", "先等一下我想一下", "沒事你繼續待命",
+]
+_FREEFORM_TAILS = [
+    "", "喔", "啦", "謝謝", "拜託", "快一點", "先這樣", "好嗎", "OK嗎",
+]
+
+
+def _make_random_utterance(seed: int) -> tuple[str, str | None, dict[str, object]]:
+    """Generate a randomized freeform utterance (mix of casual chat & computer commands)."""
+    import random
+
+    rng = random.Random(seed)
+    opener = rng.choice(_FREEFORM_OPENERS)
+    tail = rng.choice(_FREEFORM_TAILS)
+
+    # 50% pure freeform casual conversation, 50% randomized computer control commands
+    if seed % 2 == 0:
+        topic = rng.choice(_FREEFORM_CHAT_TOPICS)
+        text = f"{opener}{topic}{tail}".strip()
+        return text, None, {}
+
+    base_text, tool_name, base_args = rng.choice(_STRESS_UTTERANCE_TEMPLATES)
+    args = dict(base_args)
+    if tool_name == "voice_type_text":
+        args["text"] = f"隨意測試文字_{seed}_{rng.choice(['你好', '開會', 'OK', '專案進度'])}"
+    elif tool_name == "set_volume":
+        args["level"] = rng.randint(0, 100)
+    elif tool_name == "click_grid_cell":
+        args["cell"] = f"{rng.choice('ABCDEF')}{rng.randint(1, 6)}"
+    text = f"{opener}{base_text}{tail}".strip()
+    return text, tool_name, args
+
+
+async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rate: float = 0.99) -> tuple[int, list[tuple[int, str]]]:
+    """Run N randomized freeform dialogues + noisy/pitch-shifted PCM audio + full tool-routing stress."""
     import shutil
     import tempfile
     from types import SimpleNamespace
@@ -492,7 +533,7 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
     from jarvis.voice.audio_io import AudioIO, NullAudioIO
     from jarvis.voice.live_session import JarvisLiveSession
 
-    base_tmp = Path(tempfile.mkdtemp(prefix="archie_stress2k_"))
+    base_tmp = Path(tempfile.mkdtemp(prefix="archie_stress10k_"))
     passed = 0
     failures: list[tuple[int, str]] = []
 
@@ -501,9 +542,9 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
         for boot_i in range(1, 11):
             await _run_one_end_to_end_iteration(boot_i, base_tmp)
 
-        # 2. Spin up one persistent runtime and hammer it with `total_utterances` diverse voice turns
+        # 2. Spin up one persistent runtime and hammer it with `total_utterances` randomized freeform turns
         env_path = base_tmp / ".env"
-        _save_env_key(env_path, "AQ.stress_test_2000_key", "阿奇授權")
+        _save_env_key(env_path, "AQ.stress_test_10000_key", "阿奇授權")
         cfg = JarvisConfig.from_env(env_path)
         cfg.hud_enabled = False
         cfg.wake_word_enabled = False
@@ -523,7 +564,6 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
             on_transcript=lambda _s, _t: None,
         )
 
-        # Verify v1beta single-slash config once up front
         lc = types.LiveConnectConfig(**live.build_live_config())
         assert lc.http_options.api_version == "v1beta"
         ws_base = live._get_client()._api_client._websocket_base_url(
@@ -542,38 +582,36 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
                 return None
 
         fake_session = _StressLiveSession()
+        # Pre-generate 5 adversarial audio profiles (high pitch, low pitch, loud noise, clipping, clicks)
+        pcm_pool = [_generate_adversarial_pcm16(k) for k in range(25)]
+        report_every = max(1, total_utterances // 5)
 
         for i in range(1, total_utterances + 1):
             try:
-                utterance_text, tool_name, tool_args = _STRESS_UTTERANCE_TEMPLATES[
-                    (i - 1) % len(_STRESS_UTTERANCE_TEMPLATES)
-                ]
-                # Feed pitch-shifted / noisy / clipped 16kHz PCM into AudioIO playback + barge-in queue
-                pcm_chunk = _generate_adversarial_pcm16(i)
+                utterance_text, tool_name, tool_args = _make_random_utterance(i)
+                pcm_chunk = pcm_pool[i % len(pcm_pool)]
                 real_audio_buf.enqueue_audio(pcm_chunk)
                 if i % 7 == 0:
                     real_audio_buf.clear_playback()
 
-                # Simulate incoming transcript + audio + barge-in + async tool dispatch
                 msg = SimpleNamespace(
                     server_content=SimpleNamespace(
                         interrupted=(i % 7 == 0),
-                        input_transcription=SimpleNamespace(text=f"[第{i}句] {utterance_text}"),
-                        output_transcription=SimpleNamespace(text=f"已執行 {utterance_text}"),
+                        input_transcription=SimpleNamespace(text=utterance_text),
+                        output_transcription=SimpleNamespace(text=f"收到：{utterance_text[:20]}"),
                         model_turn=SimpleNamespace(
-                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_chunk[:64]))]
+                            parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_chunk[:32]))]
                         ),
                     ),
                     tool_call=None,
                 )
                 await live.handle_server_message(fake_session, msg)
 
-                # Execute the routed tool directly and assert clean success
-                res = await runtime.router.execute(tool_name, dict(tool_args))
-                assert res["status"] == "ok", f"Tool {tool_name} returned {res}"
+                if tool_name is not None:
+                    res = await runtime.router.execute(tool_name, tool_args)
+                    assert res["status"] == "ok", f"Tool {tool_name} returned {res}"
 
-                # Every 100th utterance, verify guardrail block & voice emergency stop/resume
-                if i % 100 == 0:
+                if i % 500 == 0:
                     blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
                     assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
                     await runtime.router.execute("emergency_stop_all", {})
@@ -584,10 +622,10 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
             except Exception as exc:
                 failures.append((i, f"{type(exc).__name__}: {exc}"))
 
-            if i % 400 == 0 or i == total_utterances:
+            if i % report_every == 0 or i == total_utterances:
                 rate = (passed / i) * 100.0
                 print(
-                    f"[STRESS-2000] {i}/{total_utterances} 完成 | 通過 {passed}/{i} ({rate:.2f}%)",
+                    f"[STRESS-10K] {i}/{total_utterances} 完成 | 通過 {passed}/{i} ({rate:.2f}%)",
                     flush=True,
                 )
     finally:
@@ -596,13 +634,12 @@ async def _run_2000_utterance_stress(total_utterances: int = 2000, min_pass_rate
     return passed, failures
 
 
-def _run_stress_test(total_runs: int = 2000, min_pass_rate: float = 0.99) -> None:
-    """Run N full utterances + noisy audio stress iterations and enforce >= 99% completion rate."""
+def _run_stress_test(total_runs: int = 10000, min_pass_rate: float = 0.99) -> None:
+    """Run N randomized freeform dialogues + noisy audio stress iterations and enforce >= 99% completion rate."""
     import time
 
     _configure_utf8_console()
 
-    # On Windows, strictly verify sounddevice + PortAudio load cleanly inside the PyInstaller bundle
     if sys.platform == "win32":
         import sounddevice as sd  # type: ignore
 
@@ -635,7 +672,7 @@ def main() -> None:
         return
     if "--stress-test" in sys.argv:
         idx = sys.argv.index("--stress-test")
-        count = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else 2000
+        count = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else 10000
         _run_stress_test(total_runs=count, min_pass_rate=0.99)
         return
 
