@@ -51,12 +51,16 @@ class JarvisLiveSession:
         if self._client is None:
             from google import genai  # type: ignore
 
-            self._client = genai.Client(api_key=self.config.gemini_api_key)
+            self._client = genai.Client(
+                api_key=self.config.gemini_api_key,
+                http_options={"api_version": "v1beta"},
+            )
         return self._client
 
     def build_live_config(self) -> dict[str, Any]:
         """Build the Gemini Live `BidiGenerateContent` setup configuration."""
         return {
+            "http_options": {"api_version": "v1beta"},
             "response_modalities": ["AUDIO"],
             "system_instruction": build_jarvis_system_prompt(self.config, self.memory),
             "tools": build_jarvis_tool_declarations(),

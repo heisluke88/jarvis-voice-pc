@@ -538,8 +538,9 @@ async def run_live_voice_tester() -> None:
     in_stream.start()
     out_stream.start()
 
-    client = genai.Client(api_key=api_key)
+    client = genai.Client(api_key=api_key, http_options={"api_version": "v1beta"})
     live_config = {
+        "http_options": {"api_version": "v1beta"},
         "response_modalities": ["AUDIO"],
         "system_instruction": SYSTEM_PROMPT,
         "tools": build_tool_declarations(),
