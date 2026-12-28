@@ -170,53 +170,308 @@ def _prompt_api_key_console(env_path: Path) -> bool:
     return True
 
 
-def _run_exe_self_test() -> None:
-    """Run an automated self-test inside the compiled Windows .exe before release."""
+async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
+    """Execute one full end-to-end cycle covering every Jarvis/Archie subsystem."""
+    import shutil
+    import threading
+    from types import SimpleNamespace
     from google.genai import types  # type: ignore
-    from jarvis.voice.audio_io import NullAudioIO
+
+    from jarvis.brain.guardrails import RiskLevel
+    from jarvis.control.computer_use import ComputerUseAgent
+    from jarvis.control.desktop_driver import MockDesktopDriver
+    from jarvis.voice.audio_io import AudioIO, NullAudioIO
     from jarvis.voice.live_session import JarvisLiveSession
 
-    app_dir = _app_home_dir()
-    test_env = app_dir / ".env.selftest"
-    _save_env_key(test_env, "test-key-first-1111", "口令A")
-    cfg1 = JarvisConfig.from_env(test_env)
-    assert cfg1.gemini_api_key == "test-key-first-1111"
+    iter_dir = base_tmp / f"iter_{iteration}"
+    if iter_dir.exists():
+        shutil.rmtree(iter_dir, ignore_errors=True)
+    iter_dir.mkdir(parents=True, exist_ok=True)
 
-    # Verify load_dotenv(override=True) replaces old key immediately in the same process
-    _save_env_key(test_env, "test-key-second-2222", "口令B")
-    cfg2 = JarvisConfig.from_env(test_env)
-    assert cfg2.gemini_api_key == "test-key-second-2222", "override=True failed!"
-    test_env.unlink(missing_ok=True)
+    try:
+        # 1. Config save + load_dotenv(override=True) hot reload
+        test_env = iter_dir / ".env"
+        _save_env_key(test_env, f"AQ.test_key_old_{iteration:04d}", "口令A")
+        cfg1 = JarvisConfig.from_env(test_env)
+        assert cfg1.gemini_api_key == f"AQ.test_key_old_{iteration:04d}"
 
-    cfg2.hud_enabled = False
-    cfg2.wake_word_enabled = False
-    cfg2.data_dir = app_dir / "selftest_data"
-    runtime = JarvisRuntime(cfg2, dry_run=True)
-    assert len(runtime.router._tools) >= 35, f"Too few tools: {len(runtime.router._tools)}"
+        _save_env_key(test_env, f"AQ.test_key_new_{iteration:04d}", "阿奇授權")
+        cfg = JarvisConfig.from_env(test_env)
+        assert cfg.gemini_api_key == f"AQ.test_key_new_{iteration:04d}", "override=True failed"
 
-    # Verify LiveConnectConfig and single-slash v1beta WebSocket base URL
-    live = JarvisLiveSession(cfg2, runtime.memory, runtime.router, NullAudioIO())
-    lc = types.LiveConnectConfig(**live.build_live_config())
-    assert lc.http_options.api_version == "v1beta"
-    ws_base = live._get_client()._api_client._websocket_base_url(
-        live._get_client()._api_client._http_options
-    )
-    assert ws_base == "wss://generativelanguage.googleapis.com", f"Bad ws_base: {ws_base}"
+        cfg.hud_enabled = False
+        cfg.wake_word_enabled = False
+        cfg.hands_free_mode = True
+        cfg.voice_confirm_passphrase = "阿奇授權"
+        cfg.data_dir = iter_dir / "data"
+        cfg.allowed_paths = [iter_dir]
+        cfg.gui_step_delay_seconds = 0.0
 
-    # Verify sounddevice module imports cleanly inside PyInstaller bundle
-    import sounddevice as sd  # type: ignore
+        # 2. Full runtime initialization (all tools wired)
+        runtime = JarvisRuntime(cfg, dry_run=True)
+        assert len(runtime.router._tools) >= 35
 
-    _ = sd.query_devices()
+        # 3. Long-term memory (Chinese + English) & habits
+        r_mem = await runtime.router.execute(
+            "remember_fact",
+            {"key": f"pref_{iteration}", "content": f"喜歡深色模式 第{iteration}次", "category": "preference"},
+        )
+        assert r_mem["status"] == "ok"
+        hits = runtime.memory.recall("深色模式")
+        assert len(hits) >= 1
+        runtime.memory.record_habit("open_app", "Chrome")
+        assert len(runtime.memory.get_top_habits()) >= 1
+
+        # 4. Guardrails: hard block + hands-free voice passphrase + replay prevention
+        blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
+        assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
+
+        pending = await runtime.router.execute(
+            "send_email",
+            {"to": "test@example.com", "subject": "測試", "body": "內文"},
+        )
+        assert pending["status"] == "awaiting_voice_passphrase"
+        apr_id = pending["approval_id"]
+
+        bad_apr = await runtime.router.execute(
+            "approve_pending_action",
+            {"approval_id": apr_id, "passphrase": "錯的口令"},
+        )
+        assert bad_apr["result"]["status"] == "denied"
+
+        ok_apr = await runtime.router.execute(
+            "approve_pending_action",
+            {"approval_id": apr_id, "passphrase": "阿奇授權"},
+        )
+        assert ok_apr["result"]["status"] == "ok"
+
+        replay_apr = await runtime.router.execute(
+            "approve_pending_action",
+            {"approval_id": apr_id, "passphrase": "阿奇授權"},
+        )
+        assert replay_apr["result"]["status"] == "denied"
+
+        # 5. Hands-free keyboard, shortcuts, scroll, A1-F6 grid zoom/click/drag
+        assert (await runtime.router.execute("voice_type_text", {"text": "繁體中文測試", "press_enter": True}))["status"] == "ok"
+        assert (await runtime.router.execute("run_shortcut", {"shortcut": "複製"}))["status"] == "ok"
+        assert (await runtime.router.execute("scroll_screen", {"direction": "往下", "amount": "一頁"}))["status"] == "ok"
+        assert (await runtime.router.execute("show_screen_grid", {}))["status"] == "ok"
+        assert (await runtime.router.execute("show_screen_grid", {"zoom_cell": "C4"}))["status"] == "ok"
+        assert (await runtime.router.execute("click_grid_cell", {"cell": "B2", "button": "雙擊"}))["status"] == "ok"
+        assert (await runtime.router.execute("drag_grid_cells", {"start_cell": "A1", "end_cell": "F6"}))["status"] == "ok"
+
+        # 6. Voice emergency stop & resume
+        stop_r = await runtime.router.execute("emergency_stop_all", {})
+        assert stop_r["result"]["status"] == "emergency_stopped"
+        assert (await runtime.router.execute("get_current_time", {}))["status"] == "halted"
+        res_r = await runtime.router.execute("resume_after_emergency_stop", {})
+        assert res_r["result"]["status"] == "resumed"
+        assert (await runtime.router.execute("get_current_time", {}))["status"] == "ok"
+
+        # 7. Computer Use multi-step loop
+        cu_responses = [
+            SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            role="model",
+                            parts=[
+                                SimpleNamespace(
+                                    function_call=SimpleNamespace(name="click", args={"x": 500, "y": 500, "intent": "點擊按鈕"}),
+                                    text=None,
+                                )
+                            ],
+                        )
+                    )
+                ]
+            ),
+            SimpleNamespace(
+                candidates=[
+                    SimpleNamespace(
+                        content=SimpleNamespace(
+                            role="model",
+                            parts=[SimpleNamespace(function_call=None, text="完成")],
+                        )
+                    )
+                ]
+            ),
+        ]
+        idx_box = {"i": 0}
+
+        def _fake_gen(**kwargs: object) -> object:
+            r = cu_responses[idx_box["i"]]
+            idx_box["i"] += 1
+            return r
+
+        cu = ComputerUseAgent(
+            config=cfg,
+            driver=MockDesktopDriver(),
+            guardrails=runtime.guardrails,
+            genai_client=SimpleNamespace(models=SimpleNamespace(generate_content=_fake_gen)),
+        )
+        cu_res = await cu.run_task("測試多步視覺操作")
+        assert cu_res["success"] is True and cu_res["steps_taken"] == 1
+
+        # 8. Gemini Live config, v1beta single-slash URL, multi-turn receive loop & barge-in
+        audio_stub = NullAudioIO()
+        live = JarvisLiveSession(
+            cfg,
+            runtime.memory,
+            runtime.router,
+            audio_stub,
+            on_transcript=lambda _s, _t: None,
+        )
+        lc = types.LiveConnectConfig(**live.build_live_config())
+        assert lc.http_options.api_version == "v1beta"
+        ws_base = live._get_client()._api_client._websocket_base_url(
+            live._get_client()._api_client._http_options
+        )
+        assert ws_base == "wss://generativelanguage.googleapis.com", f"Bad ws_base: {ws_base}"
+
+        # Simulate 3 consecutive turns (session.receive() ends after each turn, must NOT exit early!)
+        turn_batches = [
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=True,
+                        input_transcription=SimpleNamespace(text="第一輪"),
+                        output_transcription=SimpleNamespace(text="收到第一輪"),
+                        model_turn=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x01\x02"))]),
+                    ),
+                    tool_call=None,
+                )
+            ],
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        input_transcription=SimpleNamespace(text="第二輪"),
+                        output_transcription=SimpleNamespace(text="收到第二輪"),
+                        model_turn=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x03\x04"))]),
+                    ),
+                    tool_call=None,
+                )
+            ],
+            [
+                SimpleNamespace(
+                    server_content=SimpleNamespace(
+                        interrupted=False,
+                        input_transcription=SimpleNamespace(text="第三輪"),
+                        output_transcription=SimpleNamespace(text="收到第三輪"),
+                        model_turn=SimpleNamespace(parts=[SimpleNamespace(inline_data=SimpleNamespace(data=b"\x05\x06"))]),
+                    ),
+                    tool_call=None,
+                )
+            ],
+        ]
+        batch_idx = {"i": 0}
+
+        class _MultiTurnFakeSession:
+            async def receive(self):
+                if batch_idx["i"] >= len(turn_batches):
+                    return
+                msgs = turn_batches[batch_idx["i"]]
+                batch_idx["i"] += 1
+                for m in msgs:
+                    yield m
+
+            async def send_tool_response(self, function_responses):
+                return None
+
+            async def send_realtime_input(self, **kwargs):
+                return None
+
+        stop_ev = asyncio.Event()
+        await live._downlink_loop(_MultiTurnFakeSession(), stop_ev)
+        assert batch_idx["i"] == 3, f"Multi-turn loop exited early at turn {batch_idx['i']}"
+        assert audio_stub.clear_count == 1
+        assert len(audio_stub.played_chunks) == 3
+
+        # 9. AudioIO concurrent thread-safety stress (enqueue + clear simultaneously)
+        aio_obj = AudioIO()
+        errs: list[Exception] = []
+
+        def _worker_enq() -> None:
+            try:
+                for _ in range(30):
+                    aio_obj.enqueue_audio(b"\x00\x01" * 160)
+            except Exception as e:
+                errs.append(e)
+
+        def _worker_clr() -> None:
+            try:
+                for _ in range(30):
+                    aio_obj.clear_playback()
+            except Exception as e:
+                errs.append(e)
+
+        t1 = threading.Thread(target=_worker_enq)
+        t2 = threading.Thread(target=_worker_clr)
+        t1.start()
+        t2.start()
+        t1.join()
+        t2.join()
+        assert not errs, f"AudioIO thread errors: {errs}"
+    finally:
+        shutil.rmtree(iter_dir, ignore_errors=True)
+
+
+def _run_stress_test(total_runs: int = 100, min_pass_rate: float = 0.99) -> None:
+    """Run N full end-to-end iterations and enforce >= 99% completion rate."""
+    import shutil
+    import tempfile
+    import time
+
+    # On Windows, strictly verify sounddevice + PortAudio load cleanly inside the PyInstaller bundle
+    if sys.platform == "win32":
+        import sounddevice as sd  # type: ignore
+
+        _ = sd.query_devices()
+
+    base_tmp = Path(tempfile.mkdtemp(prefix="archie_stress_"))
+    passed = 0
+    failures: list[tuple[int, str]] = []
+    t0 = time.perf_counter()
+
+    try:
+        for i in range(1, total_runs + 1):
+            try:
+                asyncio.run(_run_one_end_to_end_iteration(i, base_tmp))
+                passed += 1
+            except Exception as exc:
+                failures.append((i, f"{type(exc).__name__}: {exc}"))
+            if i % 20 == 0 or i == total_runs:
+                rate = (passed / i) * 100.0
+                print(f"[STRESS] {i}/{total_runs} 完成 | 通過 {passed}/{i} ({rate:.1f}%)", flush=True)
+    finally:
+        shutil.rmtree(base_tmp, ignore_errors=True)
+
+    elapsed = time.perf_counter() - t0
+    final_rate = passed / max(1, total_runs)
     print(
-        f"[SELF-TEST PASS] v1.4 EXE verified on {sys.platform}: "
-        f"{len(runtime.router._tools)} tools, ws={ws_base}, override=True OK",
+        f"[STRESS SUMMARY] 平台={sys.platform} | 通過={passed}/{total_runs} "
+        f"({final_rate * 100:.2f}%) | 耗時={elapsed:.2f}s",
         flush=True,
     )
+    if failures:
+        print("[FAILURES] 前 5 筆失敗原因：", flush=True)
+        for idx, msg in failures[:5]:
+            print(f"  - 第 {idx} 次：{msg}", flush=True)
+
+    if final_rate < min_pass_rate:
+        raise SystemExit(
+            f"未達標！通過率 {final_rate * 100:.2f}% 低於要求的 {min_pass_rate * 100:.0f}%"
+        )
 
 
 def main() -> None:
     if "--self-test" in sys.argv:
-        _run_exe_self_test()
+        _run_stress_test(total_runs=1, min_pass_rate=1.0)
+        return
+    if "--stress-test" in sys.argv:
+        idx = sys.argv.index("--stress-test")
+        count = int(sys.argv[idx + 1]) if idx + 1 < len(sys.argv) and sys.argv[idx + 1].isdigit() else 100
+        _run_stress_test(total_runs=count, min_pass_rate=0.99)
         return
 
     import faulthandler
