@@ -1,0 +1,373 @@
+"""Unified tool registration and Gemini Live FunctionDeclaration builder (100% hands-free)."""
+
+from __future__ import annotations
+
+from typing import Any
+
+from jarvis.brain.memory import MemoryStore
+from jarvis.brain.router import TaskRouter
+from jarvis.control.computer_use import ComputerUseAgent
+from jarvis.control.hands_free import HandsFreeInputController
+from jarvis.control.windows_sys import WindowsSystemController
+from jarvis.services.calendar_mail import CalendarMailService
+from jarvis.services.media import MediaController
+from jarvis.services.smart_home import SmartHomeService
+
+
+def register_all_tools(
+    router: TaskRouter,
+    *,
+    memory: MemoryStore,
+    windows_sys: WindowsSystemController,
+    hands_free: HandsFreeInputController,
+    computer_use: ComputerUseAgent,
+    media: MediaController,
+    calendar_mail: CalendarMailService,
+    smart_home: SmartHomeService,
+) -> None:
+    """Wire all Jarvis capabilities into TaskRouter (marking slow tasks as background)."""
+    # 1. Cognitive / memory / orchestration / hands-free approval & voice brake
+    router.register_tool("get_current_time", windows_sys.get_current_time)
+    router.register_tool("get_system_status", windows_sys.get_system_status)
+    router.register_tool(
+        "remember_fact",
+        lambda key, content, category="preference", importance=3: memory.remember(
+            key=key, content=content, category=category, importance=importance
+        ).to_dict(),
+    )
+    router.register_tool(
+        "recall_memory",
+        lambda query="", category="", limit=8: [
+            m.to_dict() for m in memory.recall(query=query, category=category or None, limit=limit)
+        ],
+    )
+    router.register_tool(
+        "forget_fact",
+        lambda key: {"deleted": memory.forget(key), "key": key},
+    )
+    router.register_tool("list_habits", lambda limit=8: memory.get_top_habits(limit=limit))
+    router.register_tool("list_background_tasks", router.list_tasks)
+    router.register_tool("cancel_task", router.cancel_task)
+    router.register_tool("set_progress_interval", router.set_progress_interval)
+    router.register_tool("emergency_stop_all", router.emergency_stop_all)
+    router.register_tool("resume_after_emergency_stop", router.resume_after_emergency_stop)
+    router.register_tool("list_pending_approvals", router.guardrails.list_pending_approvals)
+    router.register_tool("approve_pending_action", router.approve_pending_action)
+    router.register_tool("deny_pending_action", router.guardrails.deny_pending_approval)
+
+    # 2. Hands-free direct voice keyboard & mouse replacement (instant!)
+    router.register_tool("voice_type_text", hands_free.voice_type_text)
+    router.register_tool("press_key_action", hands_free.press_key_action)
+    router.register_tool("run_shortcut", hands_free.run_shortcut)
+    router.register_tool("scroll_screen", hands_free.scroll_screen)
+    router.register_tool("show_screen_grid", hands_free.show_screen_grid)
+    router.register_tool("hide_screen_grid", hands_free.hide_screen_grid)
+    router.register_tool("click_grid_cell", hands_free.click_grid_cell)
+    router.register_tool("drag_grid_cells", hands_free.drag_grid_cells)
+    router.register_tool("click_visual_target", hands_free.click_visual_target)
+
+    # 3. Fast Windows system control
+    router.register_tool("open_application", windows_sys.open_application)
+    router.register_tool("list_windows", windows_sys.list_windows)
+    router.register_tool("focus_or_snap_window", windows_sys.focus_or_snap_window)
+    router.register_tool("set_volume", windows_sys.set_volume)
+    router.register_tool("get_clipboard", windows_sys.get_clipboard)
+    router.register_tool("set_clipboard", windows_sys.set_clipboard)
+    router.register_tool("list_directory", windows_sys.list_directory)
+    router.register_tool("organize_folder", windows_sys.organize_folder)
+    router.register_tool("run_shell_command", windows_sys.run_shell_command, run_in_background=True)
+
+    # 4. Full-screen multi-step visual GUI agent (background)
+    router.register_tool("run_desktop_gui_task", computer_use.run_task, run_in_background=True)
+
+    # 5. Everyday services (media, calendar/email, smart home)
+    router.register_tool("media_control", media.media_control)
+    router.register_tool("create_calendar_event", calendar_mail.create_event)
+    router.register_tool("list_calendar_events", calendar_mail.list_events)
+    router.register_tool("list_recent_emails", calendar_mail.list_recent_emails)
+    router.register_tool("send_email", calendar_mail.send_email)
+    router.register_tool("get_smart_home_state", smart_home.get_state)
+    router.register_tool("control_smart_home", smart_home.call_service)
+
+
+def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
+    """Return Gemini Live API tool declarations (all NON_BLOCKING for smooth voice dialogue)."""
+
+    def _fn(
+        name: str,
+        description: str,
+        properties: dict[str, Any] | None = None,
+        required: list[str] | None = None,
+    ) -> dict[str, Any]:
+        decl: dict[str, Any] = {
+            "name": name,
+            "description": description,
+            "behavior": "NON_BLOCKING",
+            "parameters": {
+                "type": "OBJECT",
+                "properties": properties or {},
+            },
+        }
+        if required:
+            decl["parameters"]["required"] = required
+        return decl
+
+    declarations = [
+        # --- Voice Keyboard & Mouse Direct Replacements ---
+        _fn(
+            "voice_type_text",
+            "把使用者口述的文字（支援繁體中文與英文）直接打字輸入到目前游標焦點位置。",
+            {
+                "text": {"type": "STRING", "description": "要輸入的完整文字"},
+                "press_enter": {"type": "BOOLEAN", "description": "輸入完是否順便按 Enter 送出"},
+            },
+            ["text"],
+        ),
+        _fn(
+            "press_key_action",
+            "按一下或連按指定單鍵（例如 enter, esc, backspace, tab, space, up, down, left, right, pageup, pagedown）。",
+            {
+                "key": {"type": "STRING", "description": "按鍵名稱"},
+                "repeat": {"type": "INTEGER", "description": "重複次數（預設 1）"},
+            },
+            ["key"],
+        ),
+        _fn(
+            "run_shortcut",
+            "執行常用鍵盤快捷鍵（例如：複製、貼上、復原、重做、全選、存檔、搜尋、新分頁、關閉分頁、下一個分頁、上一頁、下一頁、重新整理、切換視窗、關閉視窗、回到桌面、截圖，或自訂組合鍵如 ctrl+shift+n）。",
+            {"shortcut": {"type": "STRING", "description": "快捷鍵名稱或組合鍵"}},
+            ["shortcut"],
+        ),
+        _fn(
+            "scroll_screen",
+            "上下左右捲動目前畫面（不需動滑鼠滾輪）。",
+            {
+                "direction": {"type": "STRING", "description": "方向：up / down / left / right（或 上/下/左/右）"},
+                "amount": {"type": "STRING", "description": "幅度：small / medium / large / page（或 一點/中等/多一點/一頁）"},
+            },
+        ),
+        _fn(
+            "click_visual_target",
+            "單步快速視覺點擊：拍一張螢幕截圖，直接找出使用者口頭描述的按鈕、圖示、連結或欄位並點擊（比多步 GUI 代理快得多）。",
+            {
+                "target_description": {"type": "STRING", "description": "描述要點擊的畫面目標，例如『右上角設定齒輪』或『LINE 傳送按鈕』"},
+                "button": {"type": "STRING", "description": "click / double_click / right_click / hover（預設 click）"},
+            },
+            ["target_description"],
+        ),
+        _fn(
+            "show_screen_grid",
+            "在螢幕上疊加透明免焦點的 A1–F6 座標格線，讓使用者喊編號精準點任何位置；若填入 zoom_cell（例如 C4）則放大該格為更細的 A1–F6 子格線。",
+            {"zoom_cell": {"type": "STRING", "description": "選填：要二次放大的格線編號，例如 C4"}},
+        ),
+        _fn("hide_screen_grid", "隱藏螢幕上的 A1–F6 透明座標格線。"),
+        _fn(
+            "click_grid_cell",
+            "點擊、雙擊、右鍵或移動滑鼠到螢幕格線的指定編號（例如 C4）。",
+            {
+                "cell": {"type": "STRING", "description": "格線編號，例如 A1 到 F6"},
+                "button": {"type": "STRING", "description": "click / double_click / right_click / hover"},
+                "hide_after": {"type": "BOOLEAN", "description": "點完後是否自動隱藏格線（預設 true）"},
+            },
+            ["cell"],
+        ),
+        _fn(
+            "drag_grid_cells",
+            "免滑鼠拖曳：從起始格線編號拖曳到目標格線編號（例如從 A2 拖到 D5）。",
+            {
+                "start_cell": {"type": "STRING", "description": "起點格線編號"},
+                "end_cell": {"type": "STRING", "description": "終點格線編號"},
+                "hide_after": {"type": "BOOLEAN", "description": "拖完後是否隱藏格線（預設 true）"},
+            },
+            ["start_cell", "end_cell"],
+        ),
+        # --- Hands-Free Safety Approvals & Voice Emergency Brake ---
+        _fn(
+            "approve_pending_action",
+            "當高風險操作回傳 awaiting_voice_passphrase 且使用者親口說出安全口令後，呼叫此工具驗證口令並執行該動作。",
+            {
+                "approval_id": {"type": "STRING", "description": "待確認項目編號，例如 apr-1a2b3c"},
+                "passphrase": {"type": "STRING", "description": "使用者親口說出的安全口令（絕不可自行猜測）"},
+            },
+            ["approval_id", "passphrase"],
+        ),
+        _fn(
+            "deny_pending_action",
+            "當使用者拒絕或取消待確認的高風險操作時呼叫。",
+            {"approval_id": {"type": "STRING", "description": "待確認項目編號"}},
+            ["approval_id"],
+        ),
+        _fn("list_pending_approvals", "查詢目前等待使用者語音授權的高風險項目清單。"),
+        _fn("emergency_stop_all", "純語音緊急煞車：當使用者說『全部停下來』『緊急停止』時立即中止所有背景與 GUI 任務。"),
+        _fn("resume_after_emergency_stop", "解除緊急停止鎖定，恢復接受新操作指令。"),
+        # --- Cognitive / Memory / Orchestration ---
+        _fn("get_current_time", "取得目前本地日期與時間。"),
+        _fn("get_system_status", "查詢目前電腦作業系統、工作目錄與剩餘磁碟空間。"),
+        _fn(
+            "remember_fact",
+            "將使用者的偏好、常用路徑、聯絡人或工作習慣存入長期記憶。",
+            {
+                "key": {"type": "STRING", "description": "記憶唯一鍵名"},
+                "content": {"type": "STRING", "description": "要記住的完整內容"},
+                "category": {"type": "STRING", "description": "preference, path, app, contact, workflow, note"},
+                "importance": {"type": "INTEGER", "description": "重要度 1-5"},
+            },
+            ["key", "content"],
+        ),
+        _fn(
+            "recall_memory",
+            "搜尋先前儲存的長期記憶與個人偏好。",
+            {
+                "query": {"type": "STRING", "description": "關鍵字（留空則回傳最重要的記憶）"},
+                "category": {"type": "STRING", "description": "選填分類過濾"},
+                "limit": {"type": "INTEGER", "description": "回傳筆數上限"},
+            },
+        ),
+        _fn(
+            "forget_fact",
+            "刪除指定鍵名的長期記憶。",
+            {"key": {"type": "STRING", "description": "要刪除的記憶鍵名"}},
+            ["key"],
+        ),
+        _fn("list_habits", "查詢系統統計出使用者最常執行的習慣操作。"),
+        _fn(
+            "list_background_tasks",
+            "查詢目前背景執行的任務狀態與進度。",
+            {"only_running": {"type": "BOOLEAN", "description": "是否只顯示執行中的任務"}},
+        ),
+        _fn(
+            "cancel_task",
+            "立即中止指定的背景任務。",
+            {"task_id": {"type": "STRING", "description": "任務 ID"}},
+            ["task_id"],
+        ),
+        _fn(
+            "set_progress_interval",
+            "設定背景任務定期語音回報秒數（0 代表安靜模式）。",
+            {"seconds": {"type": "INTEGER", "description": "回報間隔秒數"}},
+            ["seconds"],
+        ),
+        # --- Windows System & Multi-Step GUI ---
+        _fn(
+            "open_application",
+            "快速開啟 Windows 應用程式或網址（例如 Chrome、VS Code、Spotify、記事本、LINE）。",
+            {
+                "app_name": {"type": "STRING", "description": "應用程式名稱"},
+                "target": {"type": "STRING", "description": "選填：要開啟的檔案路徑或網址"},
+            },
+            ["app_name"],
+        ),
+        _fn("list_windows", "列出目前 Windows 桌面上所有開啟的視窗標題。"),
+        _fn(
+            "focus_or_snap_window",
+            "切換、最大化、最小化或左右貼齊指定視窗。",
+            {
+                "title_keyword": {"type": "STRING", "description": "視窗標題關鍵字"},
+                "layout": {"type": "STRING", "description": "focus, maximize, minimize, left, right"},
+            },
+            ["title_keyword"],
+        ),
+        _fn(
+            "set_volume",
+            "調整 Windows 主音量（0 到 100）或靜音。",
+            {
+                "level": {"type": "INTEGER", "description": "音量百分比 0-100"},
+                "mute": {"type": "BOOLEAN", "description": "是否靜音"},
+            },
+        ),
+        _fn(
+            "media_control",
+            "控制目前播放中的音樂或影片（play_pause, next, previous, stop）。",
+            {"action": {"type": "STRING", "description": "play_pause, next, previous, stop"}},
+            ["action"],
+        ),
+        _fn("get_clipboard", "讀取目前 Windows 剪貼簿文字。"),
+        _fn(
+            "set_clipboard",
+            "將文字複製到 Windows 剪貼簿。",
+            {"text": {"type": "STRING", "description": "要寫入剪貼簿的內容"}},
+            ["text"],
+        ),
+        _fn(
+            "list_directory",
+            "列出指定資料夾內的檔案與子資料夾。",
+            {"path": {"type": "STRING", "description": "資料夾路徑"}},
+            ["path"],
+        ),
+        _fn(
+            "organize_folder",
+            "依副檔名自動整理資料夾內的散落檔案。",
+            {
+                "folder": {"type": "STRING", "description": "目標資料夾路徑"},
+                "dry_run": {"type": "BOOLEAN", "description": "true 表示僅預覽不移動"},
+            },
+            ["folder"],
+        ),
+        _fn(
+            "run_shell_command",
+            "在背景執行 PowerShell / 終端機指令（高風險指令會觸發安全授權）。",
+            {
+                "command": {"type": "STRING", "description": "要執行的指令"},
+                "cwd": {"type": "STRING", "description": "選填工作目錄"},
+            },
+            ["command"],
+        ),
+        _fn(
+            "run_desktop_gui_task",
+            "啟動 Gemini Computer Use 多步視覺代理，在背景連續看畫面操作複雜跨軟體任務。",
+            {
+                "goal": {"type": "STRING", "description": "具體描述要在桌面上完成的操作目標"},
+                "max_steps": {"type": "INTEGER", "description": "選填最大步數"},
+            },
+            ["goal"],
+        ),
+        # --- Everyday Services ---
+        _fn(
+            "create_calendar_event",
+            "新增一筆行事曆行程或提醒。",
+            {
+                "title": {"type": "STRING", "description": "行程標題"},
+                "start_time": {"type": "STRING", "description": "開始時間"},
+                "notes": {"type": "STRING", "description": "選填備註"},
+            },
+            ["title", "start_time"],
+        ),
+        _fn(
+            "list_calendar_events",
+            "查看即將到來的行事曆行程。",
+            {"limit": {"type": "INTEGER", "description": "顯示筆數"}},
+        ),
+        _fn(
+            "list_recent_emails",
+            "查看最近的 Email 主旨與摘要。",
+            {"max_results": {"type": "INTEGER", "description": "讀取封數"}},
+        ),
+        _fn(
+            "send_email",
+            "寄出 Email（高風險動作，須經安全授權後才會寄送）。",
+            {
+                "to": {"type": "STRING", "description": "收件人 Email"},
+                "subject": {"type": "STRING", "description": "主旨"},
+                "body": {"type": "STRING", "description": "內文"},
+            },
+            ["to", "subject", "body"],
+        ),
+        _fn(
+            "get_smart_home_state",
+            "查詢 Home Assistant 智慧家電狀態。",
+            {"entity_id": {"type": "STRING", "description": "例如 light.living_room"}},
+            ["entity_id"],
+        ),
+        _fn(
+            "control_smart_home",
+            "控制 Home Assistant 智慧家電（開關燈、冷氣、場景）。",
+            {
+                "domain": {"type": "STRING", "description": "light, switch, climate, scene"},
+                "service": {"type": "STRING", "description": "turn_on, turn_off, set_temperature"},
+                "entity_id": {"type": "STRING", "description": "裝置 entity_id"},
+            },
+            ["domain", "service", "entity_id"],
+        ),
+    ]
+
+    return [{"function_declarations": declarations}]

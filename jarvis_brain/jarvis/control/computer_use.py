@@ -1,0 +1,248 @@
+"""Gemini Computer Use visual desktop automation loop (ENVIRONMENT_DESKTOP).
+
+Implements the standard perceive -> reason -> safety-check -> act -> re-perceive loop
+with built-in support for:
+- Gemini 4 / Gemini Helium Computer Use desktop environment
+- GuardrailEngine enforcement when Gemini flags `require_confirmation` or `blocked`
+- Instant mid-task cancellation via emergency stop event or asyncio cancellation
+- Live step-by-step progress callbacks for Jarvis's voice narrator
+"""
+
+from __future__ import annotations
+
+import asyncio
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from jarvis.brain.guardrails import GuardrailEngine
+from jarvis.config import JarvisConfig
+from jarvis.control.desktop_driver import DesktopDriver
+
+
+@dataclass
+class GuiStepLog:
+    step: int
+    action: str
+    args: dict[str, Any]
+    intent: str
+    result: dict[str, Any]
+
+
+@dataclass
+class GuiTaskResult:
+    success: bool
+    summary: str
+    steps_taken: int
+    logs: list[GuiStepLog] = field(default_factory=list)
+    aborted: bool = False
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "success": self.success,
+            "summary": self.summary,
+            "steps_taken": self.steps_taken,
+            "aborted": self.aborted,
+            "recent_steps": [
+                {"step": l.step, "action": l.action, "intent": l.intent}
+                for l in self.logs[-5:]
+            ],
+        }
+
+
+class ComputerUseAgent:
+    """Runs a multi-step visual desktop automation task using Gemini Computer Use API."""
+
+    def __init__(
+        self,
+        config: JarvisConfig,
+        driver: DesktopDriver,
+        guardrails: GuardrailEngine,
+        emergency_stop_event: asyncio.Event | None = None,
+        genai_client: Any | None = None,
+    ) -> None:
+        self.config = config
+        self.driver = driver
+        self.guardrails = guardrails
+        self.emergency_stop_event = emergency_stop_event or asyncio.Event()
+        self._client = genai_client
+
+    def _get_client(self) -> Any:
+        if self._client is None:
+            from google import genai  # type: ignore
+
+            self._client = genai.Client(api_key=self.config.gemini_api_key)
+        return self._client
+
+    async def run_task(
+        self,
+        goal: str,
+        max_steps: int | None = None,
+        _on_progress: Callable[[str], None] | None = None,
+    ) -> dict[str, Any]:
+        """Execute a visual desktop task and return a structured summary dict."""
+        from google.genai import types  # type: ignore
+
+        limit = max_steps or self.config.max_gui_steps
+        client = self._get_client()
+        logs: list[GuiStepLog] = []
+
+        if _on_progress:
+            _on_progress(f"擷取桌面畫面，準備執行：{goal}")
+
+        initial_frame = await asyncio.to_thread(self.driver.take_screenshot)
+        contents: list[Any] = [
+            types.Content(
+                role="user",
+                parts=[
+                    types.Part.from_text(
+                        text=(
+                            f"你是 Windows 10/11 桌面操控子代理。請一步一步透過視覺操作完成以下任務：\n"
+                            f"{goal}\n\n"
+                            f"規則：操作準確精簡；完成後直接用繁體中文簡短總結結果，不要再呼叫多餘動作。"
+                        )
+                    ),
+                    types.Part.from_bytes(data=initial_frame.png_bytes, mime_type="image/png"),
+                ],
+            )
+        ]
+
+        tool_config = types.GenerateContentConfig(
+            tools=[
+                types.Tool(
+                    computer_use=types.ComputerUse(
+                        environment=types.Environment.ENVIRONMENT_DESKTOP,
+                    )
+                )
+            ],
+            temperature=0.2,
+        )
+
+        for step in range(1, limit + 1):
+            if self.emergency_stop_event.is_set():
+                return GuiTaskResult(
+                    success=False,
+                    summary="已依緊急停止訊號中止桌面視覺操控。",
+                    steps_taken=len(logs),
+                    logs=logs,
+                    aborted=True,
+                ).to_dict()
+
+            response = await asyncio.to_thread(
+                client.models.generate_content,
+                model=self.config.computer_use_model,
+                contents=contents,
+                config=tool_config,
+            )
+
+            candidates = getattr(response, "candidates", None) or []
+            if not candidates:
+                return GuiTaskResult(
+                    success=False,
+                    summary="模型未回傳有效回應，任務中止。",
+                    steps_taken=len(logs),
+                    logs=logs,
+                ).to_dict()
+
+            model_content = candidates[0].content
+            contents.append(model_content)
+
+            function_calls = [
+                part.function_call
+                for part in (model_content.parts or [])
+                if getattr(part, "function_call", None) is not None
+            ]
+
+            if not function_calls:
+                text_parts = [
+                    part.text
+                    for part in (model_content.parts or [])
+                    if getattr(part, "text", None)
+                ]
+                final_text = "\n".join(text_parts).strip() or "桌面視覺任務已完成。"
+                return GuiTaskResult(
+                    success=True,
+                    summary=final_text,
+                    steps_taken=len(logs),
+                    logs=logs,
+                ).to_dict()
+
+            response_parts: list[Any] = []
+            for fc in function_calls:
+                if self.emergency_stop_event.is_set():
+                    return GuiTaskResult(
+                        success=False,
+                        summary="已依緊急停止訊號中止桌面視覺操控。",
+                        steps_taken=len(logs),
+                        logs=logs,
+                        aborted=True,
+                    ).to_dict()
+
+                action_name = fc.name
+                action_args = dict(fc.args or {})
+                intent = str(action_args.get("intent", action_name))
+
+                if _on_progress:
+                    _on_progress(f"第 {step}/{limit} 步：{intent}")
+
+                # Honor Gemini Computer Use's built-in safety decision if present.
+                safety_obj = action_args.get("safety_decision")
+                safety_decision_val = None
+                safety_reason = ""
+                if isinstance(safety_obj, dict):
+                    safety_decision_val = safety_obj.get("decision")
+                    safety_reason = str(safety_obj.get("explanation", ""))
+                elif isinstance(safety_obj, str):
+                    safety_decision_val = safety_obj
+
+                if safety_decision_val in {"blocked", "require_confirmation"}:
+                    perm = await self.guardrails.authorize(
+                        f"computer_use.{action_name}",
+                        {
+                            **action_args,
+                            "safety_decision": safety_decision_val,
+                            "safety_reason": safety_reason or intent,
+                        },
+                    )
+                    if not perm.allowed:
+                        return GuiTaskResult(
+                            success=False,
+                            summary=f"操作已由安全護欄攔截或使用者拒絕：{perm.reason}",
+                            steps_taken=len(logs),
+                            logs=logs,
+                            aborted=True,
+                        ).to_dict()
+
+                exec_result = await asyncio.to_thread(
+                    self.driver.execute_action, action_name, action_args
+                )
+                logs.append(
+                    GuiStepLog(
+                        step=step,
+                        action=action_name,
+                        args=action_args,
+                        intent=intent,
+                        result=exec_result,
+                    )
+                )
+
+                await asyncio.sleep(self.config.gui_step_delay_seconds)
+                next_frame = await asyncio.to_thread(self.driver.take_screenshot)
+
+                response_parts.append(
+                    types.Part.from_function_response(
+                        name=action_name,
+                        response=exec_result,
+                    )
+                )
+                response_parts.append(
+                    types.Part.from_bytes(data=next_frame.png_bytes, mime_type="image/png")
+                )
+
+            contents.append(types.Content(role="user", parts=response_parts))
+
+        return GuiTaskResult(
+            success=False,
+            summary=f"已達最大操作步數上限（{limit} 步），任務暫停以免無限循環。",
+            steps_taken=len(logs),
+            logs=logs,
+        ).to_dict()
