@@ -32,6 +32,8 @@ class JarvisConfig:
     live_model: str = "gemini-live-1"
     computer_use_model: str = "gemini-helium"
     voice_name: str = "Charon"
+    assistant_name: str = "J.A.R.V.I.S."
+    persona_style: str = "jarvis"  # "neutral" (阿奇直球全控) or "jarvis" (賈維斯管家)
     user_title: str = "先生"
     language: str = "zh-TW"
 
@@ -87,6 +89,8 @@ class JarvisConfig:
             live_model=os.getenv("JARVIS_LIVE_MODEL", "gemini-live-1"),
             computer_use_model=os.getenv("JARVIS_COMPUTER_USE_MODEL", "gemini-helium"),
             voice_name=os.getenv("JARVIS_VOICE_NAME", "Charon"),
+            assistant_name=os.getenv("JARVIS_ASSISTANT_NAME", "J.A.R.V.I.S."),
+            persona_style=os.getenv("JARVIS_PERSONA_STYLE", "jarvis").strip().lower(),
             user_title=os.getenv("JARVIS_USER_TITLE", "先生"),
             language=os.getenv("JARVIS_LANGUAGE", "zh-TW"),
             wake_word_enabled=_parse_bool(os.getenv("JARVIS_WAKE_WORD_ENABLED"), True),

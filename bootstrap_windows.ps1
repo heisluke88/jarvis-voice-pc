@@ -1,9 +1,9 @@
-# Windows 10/11 一鍵自動下載並啟動「阿奇」純語音控電腦測試器
+# Windows 10/11 一鍵自動下載並啟動「阿奇」滿血全電腦控制系統（全部 37 項工具全開）
 $ErrorActionPreference = "Stop"
 
-Write-Host "====================================================" -ForegroundColor Cyan
-Write-Host "  正在自動下載「阿奇測試版 + 完整賈維斯大腦」..." -ForegroundColor Cyan
-Write-Host "====================================================" -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
+Write-Host "  正在自動下載「阿奇滿血全電腦控制系統 + 完整賈維斯大腦」..." -ForegroundColor Cyan
+Write-Host "============================================================" -ForegroundColor Cyan
 
 # 檢查 Python 是否已安裝
 $pyCmd = Get-Command python -ErrorAction SilentlyContinue
@@ -29,13 +29,13 @@ if (-not (Test-Path $destRoot)) {
     New-Item -ItemType Directory -Path $destRoot | Out-Null
 }
 
-# 保留使用者既有的 .env 與 data/，只覆蓋程式碼檔案
+# 保留既有的 .env、.venv 與 data/，只更新程式碼檔案
 Copy-Item -Path (Join-Path $innerDir "*") -Destination $destRoot -Recurse -Force
 Remove-Item $zipPath -Force -ErrorAction SilentlyContinue
 Remove-Item $extractTemp -Recurse -Force -ErrorAction SilentlyContinue
 
-Write-Host "[2/3] 檔案已放置於桌面：$destRoot" -ForegroundColor Green
-Write-Host "[3/3] 啟動「阿奇」測試選單..." -ForegroundColor Green
+Write-Host "[2/3] 檔案已更新至桌面：$destRoot" -ForegroundColor Green
+Write-Host "[3/3] 啟動「阿奇」滿血全電腦控制系統（全部 37 項工具）..." -ForegroundColor Green
 
-Set-Location (Join-Path $destRoot "archie_tester")
-& cmd /c "run_tester.bat"
+Set-Location (Join-Path $destRoot "jarvis_brain")
+& cmd /c "run_archie_full.bat"

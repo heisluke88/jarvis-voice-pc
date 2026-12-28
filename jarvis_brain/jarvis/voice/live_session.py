@@ -43,9 +43,8 @@ class JarvisLiveSession:
         self._last_activity_ts = time.monotonic()
         self._active_session: Any | None = None
 
-    @staticmethod
-    def _default_print_transcript(speaker: str, text: str) -> None:
-        label = "你" if speaker == "user" else "J.A.R.V.I.S."
+    def _default_print_transcript(self, speaker: str, text: str) -> None:
+        label = "你" if speaker == "user" else self.config.assistant_name
         print(f"[{label}] {text}", flush=True)
 
     def _get_client(self) -> Any:

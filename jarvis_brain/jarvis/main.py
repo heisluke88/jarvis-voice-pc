@@ -124,18 +124,21 @@ class JarvisRuntime:
         self.overlay.start()
         hotkey_listener = self._start_emergency_hotkey_listener(loop)
 
+        name = self.config.assistant_name
+        tool_count = len(self.router._tools)
         print("========================================================")
-        print("  J.A.R.V.I.S. 全免手觸語音電腦控制大腦 已啟動")
-        print(f"  語音模型：{self.config.live_model} | 視覺模型：{self.config.computer_use_model}")
-        print(f"  全免手觸模式：{'開啟（語音口令授權）' if self.config.hands_free_mode else '關閉（螢幕彈窗授權）'}")
-        print("  純語音煞車：隨時說「全部停下來」或「緊急停止」")
+        print(f"  「{name}」全免手觸全電腦語音控制系統 已啟動")
+        print(f"  語音模型：{self.config.live_model} | 視覺 GUI 模型：{self.config.computer_use_model}")
+        print(f"  已載入全電腦控制工具：{tool_count} 項（鍵盤/滑鼠/格線/多步視覺GUI/視窗/終端機/檔案/音量/記憶/服務）")
+        print(f"  高風險授權：{'純語音安全口令（免碰滑鼠）' if self.config.hands_free_mode else '螢幕彈窗確認'}")
+        print("  純語音煞車：隨時說「全部停下來」或「緊急停止」（Ctrl+C 結束）")
         print("========================================================")
 
         try:
             while True:
                 self.router.reset_emergency_stop()
                 if self.config.wake_word_enabled:
-                    self.overlay.set_status("J.A.R.V.I.S. 待命中 — 請說 Hey Jarvis")
+                    self.overlay.set_status(f"{name} 待命中 — 請說 {self.config.wake_word_name.replace('_', ' ')}")
                     detector = WakeWordDetector(
                         wake_word=self.config.wake_word_name,
                         threshold=self.config.wake_word_threshold,
@@ -144,7 +147,7 @@ class JarvisRuntime:
                     woken = await detector.wait_for_wake_word(
                         audio_io.mic_queue,
                         on_ready=lambda: print(
-                            f"\n[待命中] 請說「{self.config.wake_word_name.replace('_', ' ')}」喚醒賈維斯...",
+                            f"\n[待命中] 請說「{self.config.wake_word_name.replace('_', ' ')}」喚醒{name}...",
                             flush=True,
                         ),
                     )
@@ -152,7 +155,7 @@ class JarvisRuntime:
                         break
                     print("[已喚醒] 正在連線 Gemini Live 雙向語音...", flush=True)
 
-                self.overlay.set_status("J.A.R.V.I.S. 聆聽與控制中")
+                self.overlay.set_status(f"{name} 全電腦語音控制中")
                 session = JarvisLiveSession(
                     config=self.config,
                     memory=self.memory,
@@ -160,14 +163,17 @@ class JarvisRuntime:
                     audio_io=audio_io,
                 )
                 self.router._progress_notifier = session.notify_progress
-                await session.run(
-                    initial_greeting=f"請用簡短一句賈維斯風格向{self.config.user_title}報到，表示全語音操控已上線待命。"
+                greeting = (
+                    f"請用一句簡短自然的話說『{name}上線了，整台電腦都可以直接用語音控制，想做什麼直接說。』"
+                    if self.config.persona_style == "neutral"
+                    else f"請用簡短一句賈維斯風格向{self.config.user_title}報到，表示全語音操控已上線待命。"
                 )
+                await session.run(initial_greeting=greeting)
 
                 if not self.config.wake_word_enabled:
                     break
         except KeyboardInterrupt:
-            print("\n[J.A.R.V.I.S.] 收到關閉指令，正在安全下線...", flush=True)
+            print(f"\n[{name}] 收到關閉指令，正在安全下線...", flush=True)
         finally:
             self.router.cancel_all()
             self.overlay.stop()
@@ -177,7 +183,7 @@ class JarvisRuntime:
 
     async def run_text_console(self) -> None:
         """Interactive text console to test tools, memory, guardrails, and grid without a mic."""
-        print("=== J.A.R.V.I.S. 文字除錯模式 ===")
+        print(f"=== 「{self.config.assistant_name}」文字除錯模式（已載入 {len(self.router._tools)} 個工具）===")
         print("指令：/tools 查看工具 | /memory 查看記憶 | /call <工具名> <JSON參數> | /quit 離開\n")
         while True:
             try:
@@ -214,13 +220,21 @@ class JarvisRuntime:
 
 
 def cli_entry() -> None:
-    parser = argparse.ArgumentParser(description="J.A.R.V.I.S. 全免手觸語音電腦控制大腦")
+    parser = argparse.ArgumentParser(description="Windows 10/11 全免手觸全電腦語音控制大腦")
     parser.add_argument(
         "--mode",
         choices=["voice", "text"],
         default="voice",
-        help="voice = 完整雙向語音 + 喚醒詞；text = 本機文字工具測試模式",
+        help="voice = 完整雙向語音；text = 本機文字工具測試模式",
     )
+    parser.add_argument(
+        "--persona",
+        choices=["neutral", "jarvis"],
+        default=None,
+        help="neutral = 阿奇無角色扮演俐落全控；jarvis = 賈維斯管家風格",
+    )
+    parser.add_argument("--name", default=None, help="自訂語音助理名稱（例如 阿奇）")
+    parser.add_argument("--voice", default=None, help="覆蓋 Gemini Live 語音名稱（例如 Aoede / Charon）")
     parser.add_argument("--no-wake-word", action="store_true", help="啟動後直接連線語音，不等待喚醒詞")
     parser.add_argument("--no-hud", action="store_true", help="關閉桌面透明狀態 HUD")
     parser.add_argument("--dry-run", action="store_true", help="模擬執行系統與 GUI 操作")
@@ -228,6 +242,12 @@ def cli_entry() -> None:
     args = parser.parse_args()
 
     config = JarvisConfig.from_env(args.env)
+    if args.persona:
+        config.persona_style = args.persona
+    if args.name:
+        config.assistant_name = args.name
+    if args.voice:
+        config.voice_name = args.voice
     if args.no_wake_word:
         config.wake_word_enabled = False
     if args.no_hud:

@@ -150,3 +150,20 @@ async def test_hands_free_voice_passphrase_and_voice_emergency_stop(tmp_path: Pa
     assert resume_res["result"]["status"] == "resumed"
     ok_again = await router.execute("get_current_time", {})
     assert ok_again["status"] == "ok"
+
+
+def test_neutral_archie_full_power_persona(tmp_path: Path) -> None:
+    from jarvis.brain.memory import MemoryStore
+    from jarvis.brain.persona import build_jarvis_system_prompt
+
+    cfg = JarvisConfig(
+        data_dir=tmp_path,
+        assistant_name="阿奇",
+        persona_style="neutral",
+        hands_free_mode=True,
+    )
+    prompt = build_jarvis_system_prompt(cfg, MemoryStore(cfg.memory_db_path))
+    assert "「阿奇」" in prompt
+    assert "run_desktop_gui_task" in prompt
+    assert "不演戲" in prompt
+
