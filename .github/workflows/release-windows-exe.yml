@@ -1,0 +1,66 @@
+name: Build Windows 1-Click EXE
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "jarvis_brain/**"
+      - ".github/workflows/release-windows-exe.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows-exe:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.12
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install dependencies and PyInstaller
+        working-directory: jarvis_brain
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements-core.txt pyinstaller pytest pytest-asyncio
+
+      - name: Run unit tests on Windows
+        working-directory: jarvis_brain
+        run: |
+          $env:PYTHONPATH = "."
+          pytest -v
+
+      - name: Build standalone ArchieFullControl.exe
+        working-directory: jarvis_brain
+        run: |
+          pyinstaller --noconfirm --onefile --console `
+            --name ArchieFullControl `
+            --paths . `
+            --collect-all sounddevice `
+            --collect-all google.genai `
+            --collect-all certifi `
+            --hidden-import comtypes.stream `
+            --hidden-import pycaw.pycaw `
+            --hidden-import pygetwindow `
+            --hidden-import pynput.keyboard._win32 `
+            --hidden-import pynput.mouse._win32 `
+            archie_exe_entry.py
+
+      - name: Publish latest Windows EXE release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh release view latest-windows >$null 2>&1
+          if ($LASTEXITCODE -eq 0) {
+            gh release upload latest-windows "jarvis_brain/dist/ArchieFullControl.exe" --clobber
+          } else {
+            gh release create latest-windows "jarvis_brain/dist/ArchieFullControl.exe" `
+              --target main `
+              --title "阿奇全電腦語音控制（Windows 一鍵免安裝 EXE）" `
+              --notes "下載 ArchieFullControl.exe 後直接雙擊即可啟動（免裝 Python、免開 PowerShell、全部 37 項全電腦控制工具全開）。首次啟動會跳出設定視窗讓你貼上 Gemini API Key。"
+          }
