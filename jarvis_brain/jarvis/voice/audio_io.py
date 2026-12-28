@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import queue
+import threading
 from typing import Any
 
 
@@ -25,6 +26,7 @@ class AudioIO:
         self.mic_queue: asyncio.Queue[bytes] = asyncio.Queue(maxsize=100)
         self._play_queue: queue.Queue[bytes] = queue.Queue(maxsize=400)
         self._play_buffer = bytearray()
+        self._play_lock = threading.Lock()
         self._loop: asyncio.AbstractEventLoop | None = None
         self._in_stream: Any = None
         self._out_stream: Any = None
@@ -35,7 +37,8 @@ class AudioIO:
 
     def clear_playback(self) -> None:
         """Immediately flush queued speaker audio on user barge-in interruption."""
-        self._play_buffer.clear()
+        with self._play_lock:
+            self._play_buffer.clear()
         while True:
             try:
                 self._play_queue.get_nowait()
@@ -61,7 +64,8 @@ class AudioIO:
         self._loop = loop
 
         def _input_cb(indata: bytes, frames: int, time_info: Any, status: Any) -> None:
-            if self._muted or self._loop is None:
+            loop_ref = self._loop
+            if self._muted or loop_ref is None or loop_ref.is_closed():
                 return
             data = bytes(indata)
 
@@ -73,23 +77,27 @@ class AudioIO:
                         pass
                 self.mic_queue.put_nowait(data)
 
-            self._loop.call_soon_threadsafe(_push)
+            try:
+                loop_ref.call_soon_threadsafe(_push)
+            except RuntimeError:
+                return
 
         def _output_cb(outdata: bytearray, frames: int, time_info: Any, status: Any) -> None:
             needed = frames * self.channels * 2  # int16 = 2 bytes
-            while len(self._play_buffer) < needed:
-                try:
-                    self._play_buffer.extend(self._play_queue.get_nowait())
-                except queue.Empty:
-                    break
-            if len(self._play_buffer) >= needed:
-                outdata[:] = self._play_buffer[:needed]
-                del self._play_buffer[:needed]
-            else:
-                avail = len(self._play_buffer)
-                outdata[:avail] = self._play_buffer
-                outdata[avail:] = b"\x00" * (needed - avail)
-                self._play_buffer.clear()
+            with self._play_lock:
+                while len(self._play_buffer) < needed:
+                    try:
+                        self._play_buffer.extend(self._play_queue.get_nowait())
+                    except queue.Empty:
+                        break
+                if len(self._play_buffer) >= needed:
+                    outdata[:] = self._play_buffer[:needed]
+                    del self._play_buffer[:needed]
+                else:
+                    avail = len(self._play_buffer)
+                    outdata[:avail] = self._play_buffer
+                    outdata[avail:] = b"\x00" * (needed - avail)
+                    self._play_buffer.clear()
 
         self._in_stream = sd.RawInputStream(
             samplerate=self.input_rate,
@@ -109,14 +117,21 @@ class AudioIO:
         self._out_stream.start()
 
     def stop(self) -> None:
+        self._loop = None
         self.clear_playback()
         if self._in_stream is not None:
-            self._in_stream.stop()
-            self._in_stream.close()
+            try:
+                self._in_stream.stop()
+                self._in_stream.close()
+            except Exception:
+                pass
             self._in_stream = None
         if self._out_stream is not None:
-            self._out_stream.stop()
-            self._out_stream.close()
+            try:
+                self._out_stream.stop()
+                self._out_stream.close()
+            except Exception:
+                pass
             self._out_stream = None
 
 

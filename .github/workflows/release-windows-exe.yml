@@ -35,11 +35,11 @@ jobs:
           $env:PYTHONPATH = "."
           pytest -v
 
-      - name: Build standalone ArchieFullControl-v1.3.exe
+      - name: Build standalone ArchieFullControl-v1.4.exe
         working-directory: jarvis_brain
         run: |
           pyinstaller --noconfirm --onefile --console `
-            --name ArchieFullControl-v1.3 `
+            --name ArchieFullControl-v1.4 `
             --paths . `
             --collect-all sounddevice `
             --collect-all google.genai `
@@ -51,16 +51,21 @@ jobs:
             --hidden-import pynput.mouse._win32 `
             archie_exe_entry.py
 
+      - name: Smoke-test compiled Windows EXE
+        working-directory: jarvis_brain
+        run: |
+          .\dist\ArchieFullControl-v1.4.exe --self-test
+
       - name: Publish latest Windows EXE release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release view latest-windows >$null 2>&1
           if ($LASTEXITCODE -eq 0) {
-            gh release upload latest-windows "jarvis_brain/dist/ArchieFullControl-v1.3.exe" --clobber
+            gh release upload latest-windows "jarvis_brain/dist/ArchieFullControl-v1.4.exe" --clobber
           } else {
-            gh release create latest-windows "jarvis_brain/dist/ArchieFullControl-v1.3.exe" `
+            gh release create latest-windows "jarvis_brain/dist/ArchieFullControl-v1.4.exe" `
               --target main `
               --title "阿奇全電腦語音控制（Windows 一鍵免安裝 EXE）" `
-              --notes "下載 ArchieFullControl-v1.3.exe 後直接雙擊即可啟動（免裝 Python、免開 PowerShell、全部 40 項全電腦控制工具全開）。"
+              --notes "下載 ArchieFullControl-v1.4.exe 後直接雙擊即可啟動（修復 Windows Tkinter 跨執行緒閃退與音訊鎖，全部 40 項工具全開）。"
           }

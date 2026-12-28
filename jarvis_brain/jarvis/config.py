@@ -79,9 +79,9 @@ class JarvisConfig:
     @classmethod
     def from_env(cls, env_file: str | Path | None = None) -> "JarvisConfig":
         if env_file:
-            load_dotenv(env_file)
+            load_dotenv(env_file, override=True)
         else:
-            load_dotenv()
+            load_dotenv(override=True)
 
         data_dir = Path(os.getenv("JARVIS_DATA_DIR", "./data")).expanduser()
         return cls(
