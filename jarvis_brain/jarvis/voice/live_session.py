@@ -109,6 +109,10 @@ class JarvisLiveSession:
 
         async with client.aio.live.connect(model=self.config.live_model, config=live_config) as session:
             self._active_session = session
+            print(
+                f"\n[已連線] 「{self.config.assistant_name}」語音已上線，現在可以直接對麥克風說話！",
+                flush=True,
+            )
             try:
                 if initial_greeting:
                     await session.send_realtime_input(text=initial_greeting)
@@ -148,10 +152,17 @@ class JarvisLiveSession:
             )
 
     async def _downlink_loop(self, session: Any, stop_event: asyncio.Event) -> None:
-        async for message in session.receive():
-            if stop_event.is_set():
+        # google-genai's session.receive() yields one turn and returns on turn_complete,
+        # so we must loop to stay connected across unlimited voice turns.
+        while not stop_event.is_set():
+            received_any = False
+            async for message in session.receive():
+                received_any = True
+                if stop_event.is_set():
+                    return
+                await self.handle_server_message(session, message)
+            if not received_any:
                 break
-            await self.handle_server_message(session, message)
 
     async def _idle_watch_loop(self, stop_event: asyncio.Event) -> None:
         timeout = self.config.idle_sleep_seconds

@@ -575,34 +575,39 @@ async def run_live_voice_tester() -> None:
                     await session.send_realtime_input(audio=types.Blob(data=chunk, mime_type="audio/pcm;rate=16000"))
 
             async def downlink() -> None:
-                async for msg in session.receive():
-                    sc = getattr(msg, "server_content", None)
-                    if sc:
-                        if getattr(sc, "interrupted", False):
-                            clear_audio()
-                        itx = getattr(sc, "input_transcription", None)
-                        if itx and getattr(itx, "text", None):
-                            print(f"[你] {itx.text}", flush=True)
-                        otx = getattr(sc, "output_transcription", None)
-                        if otx and getattr(otx, "text", None):
-                            print(f"[{ASSISTANT_NAME}] {otx.text}", flush=True)
-                        mt = getattr(sc, "model_turn", None)
-                        if mt and getattr(mt, "parts", None):
-                            for p in mt.parts:
-                                idata = getattr(p, "inline_data", None)
-                                if idata and getattr(idata, "data", None):
-                                    play_q.put_nowait(idata.data)
+                while True:
+                    received_any = False
+                    async for msg in session.receive():
+                        received_any = True
+                        sc = getattr(msg, "server_content", None)
+                        if sc:
+                            if getattr(sc, "interrupted", False):
+                                clear_audio()
+                            itx = getattr(sc, "input_transcription", None)
+                            if itx and getattr(itx, "text", None):
+                                print(f"[你] {itx.text}", flush=True)
+                            otx = getattr(sc, "output_transcription", None)
+                            if otx and getattr(otx, "text", None):
+                                print(f"[{ASSISTANT_NAME}] {otx.text}", flush=True)
+                            mt = getattr(sc, "model_turn", None)
+                            if mt and getattr(mt, "parts", None):
+                                for p in mt.parts:
+                                    idata = getattr(p, "inline_data", None)
+                                    if idata and getattr(idata, "data", None):
+                                        play_q.put_nowait(idata.data)
 
-                    tc = getattr(msg, "tool_call", None)
-                    if tc and getattr(tc, "function_calls", None):
-                        async def _run_calls(fcs: list[Any]) -> None:
-                            resps = []
-                            for fc in fcs:
-                                out = await dispatch_tool(ctrl, fc.name, dict(fc.args or {}))
-                                resps.append(types.FunctionResponse(name=fc.name, id=getattr(fc, "id", None), response=out))
-                            await session.send_tool_response(function_responses=resps)
+                        tc = getattr(msg, "tool_call", None)
+                        if tc and getattr(tc, "function_calls", None):
+                            async def _run_calls(fcs: list[Any]) -> None:
+                                resps = []
+                                for fc in fcs:
+                                    out = await dispatch_tool(ctrl, fc.name, dict(fc.args or {}))
+                                    resps.append(types.FunctionResponse(name=fc.name, id=getattr(fc, "id", None), response=out))
+                                await session.send_tool_response(function_responses=resps)
 
-                        asyncio.create_task(_run_calls(list(tc.function_calls)))
+                            asyncio.create_task(_run_calls(list(tc.function_calls)))
+                    if not received_any:
+                        break
 
             await asyncio.gather(uplink(), downlink())
     except KeyboardInterrupt:

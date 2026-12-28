@@ -159,7 +159,7 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
 
 
 def main() -> None:
-    print("[版本] ArchieFullControl v1.2 (v1beta single-slash fix)", flush=True)
+    print("[版本] ArchieFullControl v1.3 (multi-turn continuous voice fix)", flush=True)
     app_dir = _app_home_dir()
     env_path = app_dir / ".env"
 
@@ -185,6 +185,14 @@ def main() -> None:
         runtime = JarvisRuntime(config, dry_run=False)
         try:
             asyncio.run(runtime.run_voice_loop())
+            print("\n[提示] 語音連線已結束。", flush=True)
+            ans = input("輸入 c 重新連線，輸入 r 重貼 API Key，直接按 Enter 關閉視窗：").strip().lower()
+            if ans == "c":
+                continue
+            if ans == "r":
+                if not _prompt_api_key_gui(env_path):
+                    break
+                continue
             break
         except Exception as exc:
             print(f"\n[錯誤] 啟動失敗：{exc}", flush=True)
