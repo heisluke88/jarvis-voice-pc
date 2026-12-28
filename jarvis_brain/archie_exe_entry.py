@@ -159,6 +159,7 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
 
 
 def main() -> None:
+    print("[版本] ArchieFullControl v1.2 (v1beta single-slash fix)", flush=True)
     app_dir = _app_home_dir()
     env_path = app_dir / ".env"
 
@@ -166,26 +167,33 @@ def main() -> None:
         if not _prompt_api_key_gui(env_path):
             sys.exit(0)
 
-    config = JarvisConfig.from_env(env_path if env_path.exists() else None)
-    if not config.gemini_api_key or config.gemini_api_key == "your_gemini_api_key_here":
-        if not _prompt_api_key_gui(env_path):
-            sys.exit(0)
-        config = JarvisConfig.from_env(env_path)
+    while True:
+        config = JarvisConfig.from_env(env_path if env_path.exists() else None)
+        if not config.gemini_api_key or config.gemini_api_key == "your_gemini_api_key_here":
+            if not _prompt_api_key_gui(env_path):
+                sys.exit(0)
+            continue
 
-    # Full-power neutral Archie defaults for 1-click launcher
-    config.assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "阿奇")
-    config.persona_style = os.getenv("JARVIS_PERSONA_STYLE", "neutral")
-    config.voice_name = os.getenv("JARVIS_VOICE_NAME", "Aoede")
-    config.wake_word_enabled = False
-    config.hands_free_mode = True
-    config.data_dir = app_dir / "data"
+        # Full-power neutral Archie defaults for 1-click launcher
+        config.assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "阿奇")
+        config.persona_style = os.getenv("JARVIS_PERSONA_STYLE", "neutral")
+        config.voice_name = os.getenv("JARVIS_VOICE_NAME", "Aoede")
+        config.wake_word_enabled = False
+        config.hands_free_mode = True
+        config.data_dir = app_dir / "data"
 
-    runtime = JarvisRuntime(config, dry_run=False)
-    try:
-        asyncio.run(runtime.run_voice_loop())
-    except Exception as exc:
-        print(f"\n[錯誤] 啟動失敗：{exc}")
-        input("按 Enter 關閉視窗...")
+        runtime = JarvisRuntime(config, dry_run=False)
+        try:
+            asyncio.run(runtime.run_voice_loop())
+            break
+        except Exception as exc:
+            print(f"\n[錯誤] 啟動失敗：{exc}", flush=True)
+            ans = input("輸入 r 重新貼上 API Key 並重試，直接按 Enter 關閉視窗：").strip().lower()
+            if ans == "r":
+                if not _prompt_api_key_gui(env_path):
+                    break
+                continue
+            break
 
 
 if __name__ == "__main__":
