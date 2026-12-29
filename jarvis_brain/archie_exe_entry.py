@@ -683,7 +683,7 @@ def main() -> None:
     crash_log = open(app_dir / "crash.log", "w", encoding="utf-8")
     faulthandler.enable(file=crash_log)
 
-    print("[版本] ArchieFullControl v1.4 (zero-Tkinter-crash + thread-safe audio)", flush=True)
+    print("[版本] ArchieFullControl v1.5 (秒開程式 + 1秒播YouTube + 42項全控制)", flush=True)
     env_path = app_dir / ".env"
 
     if not env_path.exists() and not os.getenv("GEMINI_API_KEY"):

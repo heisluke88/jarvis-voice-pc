@@ -68,6 +68,8 @@ def register_all_tools(
 
     # 3. Fast Windows system control
     router.register_tool("open_application", windows_sys.open_application)
+    router.register_tool("play_youtube", windows_sys.play_youtube)
+    router.register_tool("search_web", windows_sys.search_web)
     router.register_tool("list_windows", windows_sys.list_windows)
     router.register_tool("focus_or_snap_window", windows_sys.focus_or_snap_window)
     router.register_tool("set_volume", windows_sys.set_volume)
@@ -250,12 +252,29 @@ def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
         # --- Windows System & Multi-Step GUI ---
         _fn(
             "open_application",
-            "快速開啟 Windows 應用程式或網址（例如 Chrome、VS Code、Spotify、記事本、LINE）。",
+            "0.5 秒內直接啟動任何 Windows 程式、開始選單軟體、Store 應用、資料夾或網址（Chrome、LINE、Word、Excel、Steam、Spotify、記事本、遊戲等）。開程式一律優先用這個，不要用截圖點擊。",
             {
-                "app_name": {"type": "STRING", "description": "應用程式名稱"},
+                "app_name": {"type": "STRING", "description": "應用程式名稱、完整路徑或網址"},
                 "target": {"type": "STRING", "description": "選填：要開啟的檔案路徑或網址"},
             },
             ["app_name"],
+        ),
+        _fn(
+            "play_youtube",
+            "1 秒內直接搜尋並開啟 YouTube 播放指定歌曲、歌手、新聞或影片（零截圖、免點滑鼠）。使用者要求播歌或看 YouTube 一律用這個！",
+            {
+                "query": {"type": "STRING", "description": "要播放的歌名、歌手或影片關鍵字，例如：周杰倫 晴天"},
+            },
+            ["query"],
+        ),
+        _fn(
+            "search_web",
+            "0.3 秒內直接開啟瀏覽器搜尋 Google、YouTube、維基百科、Google 地圖、蝦皮、PChome 或 GitHub。",
+            {
+                "query": {"type": "STRING", "description": "搜尋關鍵字或完整網址"},
+                "site": {"type": "STRING", "description": "google, youtube, wikipedia, maps, shopee, pchome, github（預設 google）"},
+            },
+            ["query"],
         ),
         _fn("list_windows", "列出目前 Windows 桌面上所有開啟的視窗標題。"),
         _fn(
@@ -314,7 +333,7 @@ def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
         ),
         _fn(
             "run_desktop_gui_task",
-            "啟動 Gemini Computer Use 多步視覺代理，在背景連續看畫面操作複雜跨軟體任務。",
+            "啟動 Gemini Computer Use 多步視覺代理，僅限已開啟軟體內需要連續看畫面點擊多個步驟的複雜任務。開程式、播 YouTube、網頁搜尋請改用 open_application / play_youtube / search_web。",
             {
                 "goal": {"type": "STRING", "description": "具體描述要在桌面上完成的操作目標"},
                 "max_steps": {"type": "INTEGER", "description": "選填最大步數"},

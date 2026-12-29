@@ -112,6 +112,8 @@ _TOOL_BASE_RISK: dict[str, RiskLevel] = {
     "remember_fact": RiskLevel.AUTO_ALLOW,
     "forget_fact": RiskLevel.VOICE_CONFIRM,
     "open_application": RiskLevel.AUTO_ALLOW,
+    "play_youtube": RiskLevel.AUTO_ALLOW,
+    "search_web": RiskLevel.AUTO_ALLOW,
     "focus_or_snap_window": RiskLevel.AUTO_ALLOW,
     "set_volume": RiskLevel.AUTO_ALLOW,
     "media_control": RiskLevel.AUTO_ALLOW,
