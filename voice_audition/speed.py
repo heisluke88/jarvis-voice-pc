@@ -42,6 +42,28 @@ def stream(key, model, style, text):
     if not buf: raise RuntimeError(f"串流裡沒有聲音，事件：{kinds}")
     return (buf if buf[:4] == b"RIFF" else charon.wav(buf)), {"first": first, "total": round(time.time() - t, 2), "events": kinds}
 
+def text_only(key):
+    """試阿奇能不能只給文字、不出聲音（可以的話，聲音只算 D3 一份錢）"""
+    import asyncio
+    from google import genai
+    async def run():
+        c = genai.Client(api_key=key, http_options={"api_version": "v1beta"}); txt = ""; snd = 0; first = None; use = None
+        async with c.aio.live.connect(model=charon.LIVE, config={"response_modalities": ["TEXT"], "system_instruction": "你是賈維斯，用繁體中文簡短回答。"}) as s:
+            t = time.time(); await s.send_realtime_input(text="賈維斯，跟我說早安。")
+            async for m in s.receive():
+                u = getattr(m, "usage_metadata", None)
+                if u: use = str(u)[:600]
+                sc = getattr(m, "server_content", None)
+                if not sc: continue
+                for p in getattr(getattr(sc, "model_turn", None), "parts", None) or []:
+                    if getattr(p, "text", None): first = first or round(time.time() - t, 2); txt += p.text
+                    d = getattr(getattr(p, "inline_data", None), "data", None)
+                    if d: snd += len(d)
+                if getattr(sc, "turn_complete", False): break
+        return {"ok": bool(txt) and not snd, "text": txt, "audio_bytes": snd, "first": first, "usage": use}
+    try: return asyncio.run(asyncio.wait_for(run(), 45))
+    except Exception as e: return {"ok": False, "error": f"{type(e).__name__} {str(e).replace(key, '***')[:300]}"}
+
 def main():
     key = va.get_key(); OUT.mkdir(exist_ok=True); info = {}; fails = []
     for name, model, style, text, times in PLAN:
@@ -50,10 +72,12 @@ def main():
             try: b, info[n] = stream(key, model, style, text); (OUT / f"{n}.wav").write_bytes(b)
             except urllib.error.HTTPError as e: fails.append(f"{n}: {e.code} {e.read()[:250].decode('utf-8', 'replace')}")
             except Exception as e: fails.append(f"{n}: {type(e).__name__} {str(e).replace(key, '***')[:250]}")
-    (OUT / "清單.json").write_text(json.dumps({"lines": info, "fails": fails}, ensure_ascii=False, indent=1), encoding="utf-8")
+    tx = text_only(key)
+    (OUT / "清單.json").write_text(json.dumps({"lines": info, "text_only": tx, "fails": fails}, ensure_ascii=False, indent=1), encoding="utf-8")
     with zipfile.ZipFile(OUT.parent / "速度.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(OUT.glob("*")): z.write(p, p.name)
     print(f"{'做好了' if len(info) == TOTAL else '沒做成'}：{len(info)}/{TOTAL} 段，失敗 {len(fails)} 個")
+    print(f" 阿奇只出文字：{'可以' if tx['ok'] else '不行'} {tx.get('error', '')}")
     for k, v in info.items(): print(f" {k}：第一聲 {v['first']} 秒，全部 {v['total']} 秒")
     for x in fails: print(" -", x)
     return 0 if len(info) == TOTAL else 1
