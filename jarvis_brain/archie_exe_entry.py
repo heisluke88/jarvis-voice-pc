@@ -26,15 +26,20 @@ def _app_home_dir() -> Path:
     return home
 
 
-def _save_env_key(env_path: Path, api_key: str, passphrase: str) -> None:
+def _save_env_key(env_path: Path, api_key: str) -> None:
     lines = [
         f"GEMINI_API_KEY={api_key.strip()}",
-        "JARVIS_ASSISTANT_NAME=阿奇",
-        "JARVIS_PERSONA_STYLE=neutral",
-        "JARVIS_VOICE_NAME=Aoede",
-        "JARVIS_WAKE_WORD_ENABLED=false",
+        "JARVIS_LIVE_MODEL=gemini-live-1",
+        "JARVIS_ASSISTANT_NAME=賈維斯",
+        "JARVIS_PERSONA_STYLE=jarvis",
+        "JARVIS_VOICE_NAME=Charon",
+        "JARVIS_USER_TITLE=先生",
+        "JARVIS_WAKE_WORD_ENABLED=true",
+        "JARVIS_WAKE_WORD_NAME=賈維斯",
+        "JARVIS_IDLE_SLEEP_SECONDS=60",
         "JARVIS_HANDS_FREE_MODE=true",
-        f"JARVIS_VOICE_PASSPHRASE={passphrase.strip() or '阿奇授權'}",
+        "JARVIS_CONFIRM_TIMEOUT_SECONDS=30",
+        "JARVIS_MONTHLY_BUDGET_USD=35.0",
         "JARVIS_HUD_ENABLED=true",
         f"JARVIS_DATA_DIR={_app_home_dir() / 'data'}",
     ]
@@ -48,15 +53,15 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
 
     saved = {"ok": False}
     root = tk.Tk()
-    root.title("阿奇 — 全電腦語音控制首次設定")
-    root.geometry("520x320")
+    root.title("阿奇 1.6（賈維斯）— 全電腦語音控制首次設定")
+    root.geometry("520x270")
     root.resizable(False, False)
     root.configure(bg="#0F172A")
     root.attributes("-topmost", True)
 
     tk.Label(
         root,
-        text="阿奇 — 全免手觸電腦控制系統",
+        text="賈維斯（阿奇 1.6）— 全免手觸電腦控制系統",
         fg="#38BDF8",
         bg="#0F172A",
         font=("Microsoft JhengHei UI", 14, "bold"),
@@ -64,7 +69,7 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
 
     tk.Label(
         root,
-        text="首次啟動只需貼上一次 Gemini API Key（Ultra 訂戶可免費領每月抵用金）",
+        text="首次啟動只需貼上一次 Gemini API Key（聲音預設 Charon，紅線動作親口說「確認」放行）",
         fg="#CBD5E1",
         bg="#0F172A",
         font=("Microsoft JhengHei UI", 9),
@@ -72,7 +77,7 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
 
     btn_key_page = tk.Button(
         root,
-        text="點我開啟 Google AI Studio 領抵用金 / 取得 API Key",
+        text="點我開啟 Google AI Studio 取得 API Key",
         command=lambda: webbrowser.open("https://aistudio.google.com/apikey"),
         bg="#1E293B",
         fg="#38BDF8",
@@ -106,41 +111,21 @@ def _prompt_api_key_gui(env_path: Path) -> bool:
         relief="flat",
         font=("Consolas", 11),
     )
-    key_entry.pack(fill="x", ipady=6, pady=(4, 10))
+    key_entry.pack(fill="x", ipady=6, pady=(4, 16))
     key_entry.focus_set()
-
-    tk.Label(
-        frm,
-        text="高風險操作語音口令（刪檔 / 寄信 / 關機時口頭確認用）：",
-        fg="#F8FAFC",
-        bg="#0F172A",
-        font=("Microsoft JhengHei UI", 9),
-    ).pack(anchor="w")
-
-    pass_var = tk.StringVar(value="阿奇授權")
-    pass_entry = tk.Entry(
-        frm,
-        textvariable=pass_var,
-        bg="#1E293B",
-        fg="#F8FAFC",
-        insertbackground="#38BDF8",
-        relief="flat",
-        font=("Microsoft JhengHei UI", 10),
-    )
-    pass_entry.pack(fill="x", ipady=5, pady=(4, 14))
 
     def _on_submit() -> None:
         key = key_var.get().strip()
         if not key or len(key) < 10:
             messagebox.showwarning("請輸入 API Key", "請貼上有效的 Gemini API Key。", parent=root)
             return
-        _save_env_key(env_path, key, pass_var.get())
+        _save_env_key(env_path, key)
         saved["ok"] = True
         root.destroy()
 
     tk.Button(
         root,
-        text="儲存並立即啟動「阿奇」全語音控制",
+        text="儲存並立即啟動「賈維斯」全語音控制",
         command=_on_submit,
         bg="#0284C7",
         fg="#FFFFFF",
@@ -165,7 +150,7 @@ def _prompt_api_key_console(env_path: Path) -> bool:
     key = input("請貼上新的 Gemini API Key（留空取消）：").strip()
     if not key or len(key) < 10:
         return False
-    _save_env_key(env_path, key, "阿奇授權")
+    _save_env_key(env_path, key)
     print(f"[完成] 已儲存金鑰（尾碼 ...{key[-4:]}）", flush=True)
     return True
 
@@ -191,18 +176,18 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
     try:
         # 1. Config save + load_dotenv(override=True) hot reload
         test_env = iter_dir / ".env"
-        _save_env_key(test_env, f"AQ.test_key_old_{iteration:04d}", "口令A")
+        _save_env_key(test_env, f"AQ.test_key_old_{iteration:04d}")
         cfg1 = JarvisConfig.from_env(test_env)
         assert cfg1.gemini_api_key == f"AQ.test_key_old_{iteration:04d}"
+        assert cfg1.voice_name == "Charon" and cfg1.persona_style == "jarvis"
 
-        _save_env_key(test_env, f"AQ.test_key_new_{iteration:04d}", "阿奇授權")
+        _save_env_key(test_env, f"AQ.test_key_new_{iteration:04d}")
         cfg = JarvisConfig.from_env(test_env)
         assert cfg.gemini_api_key == f"AQ.test_key_new_{iteration:04d}", "override=True failed"
 
         cfg.hud_enabled = False
         cfg.wake_word_enabled = False
         cfg.hands_free_mode = True
-        cfg.voice_confirm_passphrase = "阿奇授權"
         cfg.data_dir = iter_dir / "data"
         cfg.allowed_paths = [iter_dir]
         cfg.gui_step_delay_seconds = 0.0
@@ -222,7 +207,7 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
         runtime.memory.record_habit("open_app", "Chrome")
         assert len(runtime.memory.get_top_habits()) >= 1
 
-        # 4. Guardrails: hard block + hands-free voice passphrase + replay prevention
+        # 4. Guardrails: hard block + mic-only '確認' + replay prevention
         blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
         assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
 
@@ -230,26 +215,27 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
             "send_email",
             {"to": "test@example.com", "subject": "測試", "body": "內文"},
         )
-        assert pending["status"] == "awaiting_voice_passphrase"
+        assert pending["status"] == "awaiting_mic_confirmation"
         apr_id = pending["approval_id"]
 
-        bad_apr = await runtime.router.execute(
+        # AI attempting to call legacy approve_pending_action must be blocked
+        ai_bypass = await runtime.router.execute(
             "approve_pending_action",
-            {"approval_id": apr_id, "passphrase": "錯的口令"},
+            {"approval_id": apr_id},
         )
-        assert bad_apr["result"]["status"] == "denied"
+        assert ai_bypass["status"] == "blocked"
 
-        ok_apr = await runtime.router.execute(
-            "approve_pending_action",
-            {"approval_id": apr_id, "passphrase": "阿奇授權"},
-        )
-        assert ok_apr["result"]["status"] == "ok"
+        runtime.guardrails.mark_prompt_spoken(apr_id)
+        bad_tok = runtime.guardrails.minter.mint_from_mic_audio("不要確認")
+        assert bad_tok is None
 
-        replay_apr = await runtime.router.execute(
-            "approve_pending_action",
-            {"approval_id": apr_id, "passphrase": "阿奇授權"},
-        )
-        assert replay_apr["result"]["status"] == "denied"
+        ok_tok = runtime.guardrails.minter.mint_from_mic_audio("確認")
+        assert ok_tok is not None
+        ok_apr = await runtime.router.execute_confirmed_by_mic(ok_tok, approval_id=apr_id)
+        assert ok_apr["status"] == "ok"
+
+        replay_apr = await runtime.router.execute_confirmed_by_mic(ok_tok, approval_id=apr_id)
+        assert replay_apr["status"] == "denied"
 
         # 5. Hands-free keyboard, shortcuts, scroll, A1-F6 grid zoom/click/drag
         assert (await runtime.router.execute("voice_type_text", {"text": "繁體中文測試", "press_enter": True}))["status"] == "ok"
@@ -544,12 +530,11 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
 
         # 2. Spin up one persistent runtime and hammer it with `total_utterances` randomized freeform turns
         env_path = base_tmp / ".env"
-        _save_env_key(env_path, "AQ.stress_test_10000_key", "阿奇授權")
+        _save_env_key(env_path, "AQ.stress_test_10000_key")
         cfg = JarvisConfig.from_env(env_path)
         cfg.hud_enabled = False
         cfg.wake_word_enabled = False
         cfg.hands_free_mode = True
-        cfg.voice_confirm_passphrase = "阿奇授權"
         cfg.data_dir = base_tmp / "data"
         cfg.allowed_paths = [base_tmp]
 
@@ -602,6 +587,7 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
                         model_turn=SimpleNamespace(
                             parts=[SimpleNamespace(inline_data=SimpleNamespace(data=pcm_chunk[:32]))]
                         ),
+                        turn_complete=True,
                     ),
                     tool_call=None,
                 )
@@ -683,7 +669,7 @@ def main() -> None:
     crash_log = open(app_dir / "crash.log", "w", encoding="utf-8")
     faulthandler.enable(file=crash_log)
 
-    print("[版本] ArchieFullControl v1.5 (秒開程式 + 1秒播YouTube + 42項全控制)", flush=True)
+    print("[版本] ArchieFullControl v1.6 (賈維斯管家個性 + Charon 聲音 + 回音消除 + 自動重連)", flush=True)
     env_path = app_dir / ".env"
 
     if not env_path.exists() and not os.getenv("GEMINI_API_KEY"):
@@ -701,12 +687,11 @@ def main() -> None:
         tail = config.gemini_api_key[-4:] if len(config.gemini_api_key) >= 4 else "????"
         print(f"[金鑰] 已載入 API Key（尾碼 ...{tail}）", flush=True)
 
-        # Full-power neutral Archie defaults for 1-click launcher.
+        # Archi 1.6 defaults: fixed Jarvis persona, Charon voice (auto-fallback), 60s '賈維斯' wake word.
         # hud_enabled=False prevents Windows Tcl/Tk background-thread C-level crashes.
-        config.assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "阿奇")
-        config.persona_style = os.getenv("JARVIS_PERSONA_STYLE", "neutral")
-        config.voice_name = os.getenv("JARVIS_VOICE_NAME", "Aoede")
-        config.wake_word_enabled = False
+        config.assistant_name = os.getenv("JARVIS_ASSISTANT_NAME", "賈維斯")
+        config.persona_style = os.getenv("JARVIS_PERSONA_STYLE", "jarvis")
+        config.update_voice_settings(voice_name=os.getenv("JARVIS_VOICE_NAME", "Charon"))
         config.hands_free_mode = True
         config.hud_enabled = False
         config.data_dir = app_dir / "data"
@@ -724,7 +709,7 @@ def main() -> None:
                 continue
             break
         except KeyboardInterrupt:
-            print("\n[阿奇] 已安全停止。", flush=True)
+            print("\n[賈維斯] 已安全停止。", flush=True)
             break
         except BaseException as exc:
             print(f"\n[錯誤] 啟動失敗：{exc}", flush=True)

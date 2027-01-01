@@ -77,6 +77,7 @@ class HandsFreeInputController:
         driver: DesktopDriver,
         overlay: HandsFreeOverlay | None = None,
         genai_client: Any | None = None,
+        guardrails: Any | None = None,
     ) -> None:
         self.config = config
         self.driver = driver
@@ -84,6 +85,7 @@ class HandsFreeInputController:
         self.grid = ScreenGridMapper(screen_width=width, screen_height=height, rows=6, cols=6)
         self.overlay = overlay or HandsFreeOverlay(self.grid, enabled=True)
         self._client = genai_client
+        self.guardrails = guardrails
 
     def _get_client(self) -> Any:
         if self._client is None:
@@ -271,6 +273,21 @@ class HandsFreeInputController:
             }
 
         nx, ny = int(data["x"]), int(data["y"])
+        detected_label = str(data.get("label", target_description))
+        if self.guardrails is not None:
+            perm = await self.guardrails.authorize(
+                "click_visual_target",
+                {"target_description": target_description, "detected_label": detected_label},
+            )
+            if not perm.allowed:
+                return {
+                    "ok": False,
+                    "blocked": perm.confirmation_method == "blocked",
+                    "awaiting_mic_confirmation": perm.confirmation_method == "awaiting_mic_confirm",
+                    "approval_id": perm.pending_approval_id,
+                    "reason": perm.reason,
+                }
+
         action_map = {
             "click": "click",
             "double_click": "double_click",
@@ -286,6 +303,6 @@ class HandsFreeInputController:
             **res,
             "found": True,
             "target": target_description,
-            "label": data.get("label", target_description),
+            "label": detected_label,
             "norm_coord": [nx, ny],
         }

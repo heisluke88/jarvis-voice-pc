@@ -86,8 +86,25 @@ class ComputerUseAgent:
         from google.genai import types  # type: ignore
 
         limit = max_steps or self.config.max_gui_steps
-        client = self._get_client()
         logs: list[GuiStepLog] = []
+
+        # Pre-check initial goal against red lines BEFORE taking screenshots or acting
+        goal_perm = await self.guardrails.authorize("run_desktop_gui_task", {"goal": goal})
+        if not goal_perm.allowed:
+            return {
+                **GuiTaskResult(
+                    success=False,
+                    summary=f"操作已由安全紅線攔截或等待確認：{goal_perm.reason}",
+                    steps_taken=0,
+                    logs=logs,
+                    aborted=True,
+                ).to_dict(),
+                "guardrail_status": goal_perm.confirmation_method,
+                "approval_id": goal_perm.pending_approval_id,
+                "risk_level": goal_perm.risk_level.value,
+            }
+
+        client = self._get_client()
 
         if _on_progress:
             _on_progress(f"擷取桌面畫面，準備執行：{goal}")
@@ -101,7 +118,8 @@ class ComputerUseAgent:
                         text=(
                             f"你是 Windows 10/11 桌面操控子代理。請一步一步透過視覺操作完成以下任務：\n"
                             f"{goal}\n\n"
-                            f"規則：操作準確精簡；完成後直接用繁體中文簡短總結結果，不要再呼叫多餘動作。"
+                            f"規則：操作準確精簡；嚴禁觸碰雷電模擬器（LDPlayer）或密碼金鑰，嚴禁自動點擊「不儲存」；"
+                            f"每一步請在 args 附上清楚的 intent 說明你要點的按鈕或文字。完成後用繁體中文簡短總結。"
                         )
                     ),
                     types.Part.from_bytes(data=initial_frame.png_bytes, mime_type="image/png"),
@@ -187,7 +205,7 @@ class ComputerUseAgent:
                 if _on_progress:
                     _on_progress(f"第 {step}/{limit} 步：{intent}")
 
-                # Honor Gemini Computer Use's built-in safety decision if present.
+                # Archi 1.6 Red Line: EVERY single GUI step MUST pass through GuardrailEngine!
                 safety_obj = action_args.get("safety_decision")
                 safety_decision_val = None
                 safety_reason = ""
@@ -197,23 +215,28 @@ class ComputerUseAgent:
                 elif isinstance(safety_obj, str):
                     safety_decision_val = safety_obj
 
-                if safety_decision_val in {"blocked", "require_confirmation"}:
-                    perm = await self.guardrails.authorize(
-                        f"computer_use.{action_name}",
-                        {
-                            **action_args,
-                            "safety_decision": safety_decision_val,
-                            "safety_reason": safety_reason or intent,
-                        },
-                    )
-                    if not perm.allowed:
-                        return GuiTaskResult(
+                perm = await self.guardrails.authorize(
+                    f"computer_use.{action_name}",
+                    {
+                        **action_args,
+                        "intent": intent,
+                        "safety_decision": safety_decision_val,
+                        "safety_reason": safety_reason or intent,
+                    },
+                )
+                if not perm.allowed:
+                    return {
+                        **GuiTaskResult(
                             success=False,
-                            summary=f"操作已由安全護欄攔截或使用者拒絕：{perm.reason}",
+                            summary=f"視覺代理第 {step} 步已由安全紅線攔截或等待確認：{perm.reason}",
                             steps_taken=len(logs),
                             logs=logs,
                             aborted=True,
-                        ).to_dict()
+                        ).to_dict(),
+                        "guardrail_status": perm.confirmation_method,
+                        "approval_id": perm.pending_approval_id,
+                        "risk_level": perm.risk_level.value,
+                    }
 
                 exec_result = await asyncio.to_thread(
                     self.driver.execute_action, action_name, action_args

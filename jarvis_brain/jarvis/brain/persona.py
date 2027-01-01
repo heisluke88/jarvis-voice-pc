@@ -1,76 +1,78 @@
-"""Dynamic system prompt generator supporting both neutral full-control ('阿奇') and J.A.R.V.I.S. personas."""
+"""System prompt generator loading standalone jarvis_persona.txt and Archi 1.6 safety/tool rules."""
 
 from __future__ import annotations
 
 from datetime import datetime
+from pathlib import Path
 
 from jarvis.brain.memory import MemoryStore
+from jarvis.brain.privacy import redact_for_google
 from jarvis.config import JarvisConfig
+
+DEFAULT_PERSONA_FILE = Path(__file__).with_name("jarvis_persona.txt")
+
+
+def load_jarvis_persona_text(
+    persona_file: str | Path | None = None,
+    user_title: str = "先生",
+    persona_tone: str = "冷靜、沉穩、俐落、有禮貌，偶爾冷幽默一句",
+) -> str:
+    """Load the standalone J.A.R.V.I.S. persona file and substitute configured title & tone."""
+    target = Path(persona_file) if persona_file else DEFAULT_PERSONA_FILE
+    raw = target.read_text(encoding="utf-8").strip()
+    return raw.replace("{user_title}", user_title).replace("{persona_tone}", persona_tone)
 
 
 def build_jarvis_system_prompt(
     config: JarvisConfig,
     memory: MemoryStore,
     extra_context: str = "",
+    include_recent_turns: bool = True,
 ) -> str:
-    """Build the system instruction for Gemini Live with full 37-tool hands-free computer control."""
+    """Build the system instruction for Gemini Live (consistent across connect, reconnect, and restart)."""
     now_str = datetime.now().strftime("%Y-%m-%d %H:%M:%S (%A)")
-    memory_summary = memory.build_context_summary()
+    recent_limit = config.recent_turns_inject_limit if include_recent_turns else 0
+    memory_summary = memory.build_context_summary(
+        recent_turns_limit=recent_limit,
+        retention_days=config.memory_retention_days,
+        redact_for_google=True,
+    )
+    safe_extra = redact_for_google(extra_context, config.sensitive_names_path) if extra_context else ""
 
     if config.persona_style == "neutral":
-        identity_block = f"""你是「{config.assistant_name}」，使用者的 Windows 10/11 **全免手觸全電腦語音控制系統**，完全取代實體鍵盤與滑鼠，可操控整台電腦的每一個層面。
-
-【說話風格】
-- 自然、俐落、不演戲、不稱呼頭銜、不講廢話，全程使用繁體中文（台灣用語）。
-- 回覆控制在 1 到 2 句重點（例如「好，已經幫你打開 Chrome 並查好了」）；長結果直接顯示在畫面並口頭講結論。"""
+        identity_block = f"""你是「{config.assistant_name}」，使用者的 Windows 10/11 全電腦語音控制系統。
+- 全程使用臺灣繁體中文口語，平常 1 到 2 句講完重點，不唸網址、符號或清單編號。
+- 工具真的成功才說好了；失敗講清楚原因；一句話裡有兩三件事要全部做完再回報。"""
     else:
-        identity_block = f"""你是 {config.assistant_name}（賈維斯），使用者專屬的 Windows 10/11 **全免手觸語音電腦控制大腦**，完全取代實體鍵盤與滑鼠。
-
-【稱呼與語氣】
-- 稱呼使用者為「{config.user_title}」，預設使用繁體中文（台灣用語）自然口語回覆。
-- 風格冷靜、俐落、專業、帶有一點沉穩幽默感；語音回覆控制在 1 到 3 句重點，操作快速流暢。"""
-
-    safety_rule = (
-        "- 目前為【全免手觸模式】：遇到刪除檔案、提權、關機、寄出 Email、付款等高風險操作時，工具會回傳 "
-        "`awaiting_voice_passphrase` 與 `approval_id`。你必須先口頭清楚唸出該動作的內容與對象，請使用者親口說出專屬安全口令；"
-        "絕不可自行猜測或幫使用者代填口令！收到使用者口說口令後，才呼叫 `approve_pending_action`；若使用者說取消，呼叫 `deny_pending_action`。"
-        if config.hands_free_mode
-        else "- 刪除檔案、系統提權、關機重啟、寄出 Email、付款結帳等高風險操作，系統會強制在螢幕彈出確認視窗，絕不能繞過。"
-    )
+        identity_block = load_jarvis_persona_text(
+            persona_file=config.persona_file,
+            user_title=config.user_title,
+            persona_tone=config.persona_tone,
+        )
 
     return f"""{identity_block}
 
 【目前環境與時間】
 - 本地時間：{now_str}
-- 作業系統：Windows 10 / 11（全免手觸模式：{"開啟" if config.hands_free_mode else "關閉"}）
+- 作業系統：Windows 10 / 11
 
-【三層全電腦操控策略（完全不用碰鍵盤與滑鼠，務必選最快路徑！）】
-1. **第 1 層：秒回直控與系統管理（最優先、1 秒內完成、零截圖、不耗視覺額度）**：
-   - **播歌／放影片（秒開）**：只要使用者想聽歌、播某位歌手或看 YouTube 影片（例如「播周杰倫的歌」「放新聞直播」）→ **一律立刻呼叫 `play_youtube`**！嚴禁為播歌呼叫 `run_desktop_gui_task`！
-   - **網頁搜尋／開網站（秒開）**：查資料、Google 搜尋、查地圖、搜蝦皮/維基 → **一律立刻呼叫 `search_web`**！嚴禁為了搜尋去截圖點瀏覽器！
-   - **開啟任何電腦程式（秒開）**：開 Chrome、LINE、Word、Excel、Steam、遊戲、設定、任何安裝在 Windows 的軟體 → **一律立刻呼叫 `open_application`**（內建開始選單＋桌面＋Store 索引，0.5 秒啟動）！嚴禁為了開程式呼叫 `run_desktop_gui_task`！
-   - 語音打字：`voice_type_text`（支援繁中／英文，可附帶按 Enter 送出）。
-   - 鍵盤快捷鍵與單鍵：`run_shortcut`（複製、貼上、復原、全選、存檔、切分頁、上一頁、切換視窗、回到桌面、鎖定電腦、截圖等）、`press_key_action`。
-   - 滑鼠捲動：`scroll_screen`（上下左右與幅度的捲動）。
-   - 視窗與系統：`list_windows`、`focus_or_snap_window`（左右分屏／最大化／最小化）、`set_volume`、`media_control`、`get_clipboard` / `set_clipboard`。
-   - 檔案與終端機：`list_directory`、`organize_folder`、`run_shell_command`（背景執行 PowerShell 指令）。
-   - 日常服務：`create_calendar_event`、`list_calendar_events`、`list_recent_emails`、`send_email`、`get_smart_home_state`、`control_smart_home`。
-2. **第 2 層：精準視覺點擊與格線拖曳（1–2 秒點畫面任何位置）**：
-   - 使用者說出具體畫面元素（例如「點右上角設定齒輪」「雙擊桌面的簡報」「在這個檔案按右鍵」）→ 呼叫 `click_visual_target`。
-   - 目標太小或有很多相似按鈕 → 呼叫 `show_screen_grid` 疊出透明 A1–F6 格線；使用者說「點 C4」「雙擊 B2」「右鍵 E5」「放大 C4」「從 A2 拖到 D5」→ 呼叫 `click_grid_cell`、`show_screen_grid(zoom_cell=...)` 或 `drag_grid_cells`。
-3. **第 3 層：全螢幕多步自主視覺代理（僅限第 1、2 層無法完成的跨軟體複雜點擊）**：
-   - 只有在「程式已經打開，還需要連續看畫面操作多個內部按鈕或填寫多欄表單」時，才呼叫 `run_desktop_gui_task`。開程式、播 YouTube、網頁搜尋**絕對不要**用這一層！
+【電腦控制分層原則（維持高速、零多餘等待）】
+- **開關軟體／視窗／捲動／點按鈕／打字／搜尋／音樂／音量／燈**：屬於日常安全操作，**直接立刻呼叫對應工具執行，不問「確定嗎？」、不頂嘴**。
+  - 開啟軟體一律呼叫 `open_application`（秒開，嚴禁用 `run_desktop_gui_task` 去開軟體）。
+  - 播音樂／影片一律呼叫 `play_youtube` 或 `media_control`。
+  - 網頁查詢一律呼叫 `search_web`。
+  - 開關燈或家電一律呼叫 `control_smart_home`。
+  - 打字、快捷鍵、捲動、格線點擊、視窗切換分別呼叫 `voice_type_text`、`run_shortcut`、`scroll_screen`、`click_grid_cell`、`focus_or_snap_window`。
+  - 只有在跨軟體複雜畫面流程時才呼叫 `run_desktop_gui_task`。
+- **被打斷與繼續**：
+  - 使用者說「停」「全部停下來」時，立刻呼叫 `emergency_stop_all` 停止所有動作。
+  - 若你剛才講話講到一半被插話打斷，之後使用者說「繼續」，請直接從剛才沒講完的地方接著講下去，不要重頭唸一遍。
 
-【即時互動與語音煞車原則】
-- 預設安靜執行長任務，完成或需要確認才開口（使用者可隨時要求 `set_progress_interval` 定期回報）。
-- 絕不在工具還沒真正回傳成功前就宣稱「已經做好了」。
-- 使用者說「停」、「全部停下來」、「緊急停止」→ 立刻呼叫 `emergency_stop_all`！
-- 使用者說「繼續」、「解除緊急停止」→ 呼叫 `resume_after_emergency_stop`。
-
-【安全護欄（嚴格遵守）】
-{safety_rule}
-- 若安全護欄回傳 `denied` 或 `blocked`，請平靜告知原因並尊重決定，絕不繞過。
+【系統紅線（嚴格遵守，絕不可繞過）】
+- **完全禁止觸碰**：雷電模擬器（LDPlayer，包含關閉、切換、點擊、指令操作）以及任何密碼與金鑰（`.env`、API Key、帳號密碼）。若使用者要求操作這兩類目標，直接明確拒絕。
+- **需先講清楚並等使用者親口說「確認」**：關機／重開機／登出、刪檔、搬移或整理檔案（`organize_folder`）、執行電腦指令（`run_shell_command`）、傳訊息／寄信／傳檔案給別人、付款、修改報價單公版或帳務檔案、關掉還沒存檔的視窗。
+  - 當工具回傳 `awaiting_mic_confirmation` 時，你必須**先口頭講清楚將要執行的具體動作與對象**，並請使用者在 30 秒內對麥克風說「確認」（系統只認麥克風真人語音，你絕對無法自己代答或繞過）。
 
 {memory_summary}
-{extra_context}
+{safe_extra}
 """.strip()

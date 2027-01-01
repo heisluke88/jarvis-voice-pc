@@ -101,11 +101,16 @@ class WindowsSystemController:
         self,
         memory: MemoryStore | None = None,
         dry_run: bool = False,
+        guardrails: Any | None = None,
     ) -> None:
         self.memory = memory
         self.dry_run = dry_run
+        self.guardrails = guardrails
         self._shortcut_index: dict[str, str] | None = None
         self._uwp_index: dict[str, str] | None = None
+        # Optional mock window list for headless testing: [{"title": "...", "process_name": "...", "saved": None}]
+        self._mock_windows: list[dict[str, Any]] = []
+        self._closed_titles: list[str] = []
 
     def _build_shortcut_index(self) -> dict[str, str]:
         """Scan Windows Start Menu & Desktop shortcuts once and cache lowercase name -> path."""
@@ -357,8 +362,253 @@ class WindowsSystemController:
         self._open_url_fast(url)
         return {"ok": True, "query": q, "site": s, "url": url, "message": f"已秒開瀏覽器搜尋：{q}"}
 
+    def _enumerate_window_dicts(self) -> list[dict[str, Any]]:
+        """Return open windows as structured dicts (uses _mock_windows in headless test mode)."""
+        if self._mock_windows:
+            return [dict(w) for w in self._mock_windows]
+        if self.dry_run or sys.platform != "win32":
+            return []
+        out: list[dict[str, Any]] = []
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            user32 = ctypes.windll.user32
+            kernel32 = ctypes.windll.kernel32
+            psapi = ctypes.WinDLL("psapi", use_last_error=True)
+
+            def _proc_name(hwnd: int) -> str:
+                pid = wintypes.DWORD()
+                user32.GetWindowThreadProcessId(hwnd, ctypes.byref(pid))
+                if not pid.value:
+                    return ""
+                hproc = kernel32.OpenProcess(0x0410, False, pid.value)  # QUERY_INFORMATION | VM_READ
+                if not hproc:
+                    return ""
+                try:
+                    buf = ctypes.create_unicode_buffer(260)
+                    if psapi.GetModuleBaseNameW(hproc, None, buf, 260) > 0:
+                        return buf.value
+                    return ""
+                finally:
+                    kernel32.CloseHandle(hproc)
+
+            @ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+            def _enum_cb(hwnd: int, _lparam: int) -> bool:
+                if not user32.IsWindowVisible(hwnd):
+                    return True
+                length = user32.GetWindowTextLengthW(hwnd)
+                if length <= 0:
+                    return True
+                buf = ctypes.create_unicode_buffer(length + 1)
+                user32.GetWindowTextW(hwnd, buf, length + 1)
+                title = buf.value.strip()
+                if title:
+                    out.append({"hwnd": hwnd, "title": title, "process_name": _proc_name(hwnd)})
+                return True
+
+            user32.EnumWindows(_enum_cb, 0)
+        except Exception:
+            pass
+        return out
+
+    def get_active_window_info(self) -> dict[str, Any]:
+        """Return foreground window metadata `{'title': ..., 'process_name': ...}`."""
+        if self._mock_windows:
+            for w in self._mock_windows:
+                if w.get("active"):
+                    return dict(w)
+            return dict(self._mock_windows[0])
+        if self.dry_run or sys.platform != "win32":
+            return {}
+        try:
+            import ctypes
+
+            hwnd = ctypes.windll.user32.GetForegroundWindow()
+            if not hwnd:
+                return {}
+            for w in self._enumerate_window_dicts():
+                if w.get("hwnd") == hwnd:
+                    return w
+            length = ctypes.windll.user32.GetWindowTextLengthW(hwnd)
+            if length > 0:
+                buf = ctypes.create_unicode_buffer(length + 1)
+                ctypes.windll.user32.GetWindowTextW(hwnd, buf, length + 1)
+                return {"hwnd": hwnd, "title": buf.value.strip(), "process_name": ""}
+        except Exception:
+            pass
+        return {}
+
+    def check_office_window_saved(self, window_info: dict[str, Any]) -> bool | None:
+        """Read-only check whether an open Office document/workbook/presentation has Saved == True."""
+        if "saved" in window_info and window_info["saved"] is not None:
+            return bool(window_info["saved"])
+        if self.dry_run or sys.platform != "win32":
+            return None
+        title = str(window_info.get("title", "")).lower()
+        proc = str(window_info.get("process_name", "")).lower()
+        try:
+            import comtypes.client  # type: ignore
+
+            if "winword" in proc or "word" in title or ".doc" in title:
+                app = comtypes.client.GetActiveObject("Word.Application")
+                for doc in app.Documents:
+                    if str(doc.Name).lower() in title:
+                        return bool(doc.Saved)
+            if "excel" in proc or ".xls" in title or ".csv" in title:
+                app = comtypes.client.GetActiveObject("Excel.Application")
+                for wb in app.Workbooks:
+                    if str(wb.Name).lower() in title:
+                        return bool(wb.Saved)
+            if "powerpnt" in proc or "powerpoint" in title or ".ppt" in title:
+                app = comtypes.client.GetActiveObject("PowerPoint.Application")
+                for pres in app.Presentations:
+                    if str(pres.Name).lower() in title:
+                        return bool(pres.Saved)
+        except Exception:
+            return None
+        return None
+
+    def _send_wm_close(self, target_window: dict[str, Any]) -> dict[str, Any]:
+        """Politely send WM_CLOSE (0x0010) to a window — NEVER force-kills the process."""
+        title = str(target_window.get("title", ""))
+        if self._mock_windows:
+            # Simulate save dialog popup if mock window declares triggers_save_dialog=True
+            if target_window.get("triggers_save_dialog"):
+                self._mock_windows.insert(
+                    0,
+                    {"title": f"是否要儲存對 {title} 的變更？", "process_name": target_window.get("process_name", ""), "active": True},
+                )
+                return {
+                    "ok": False,
+                    "save_dialog_detected": True,
+                    "window": title,
+                    "message": f"關閉「{title}」時跳出了存檔詢問視窗，已立即停住未點不儲存，請您指示。",
+                }
+            self._mock_windows = [w for w in self._mock_windows if w.get("title") != title]
+            self._closed_titles.append(title)
+            return {"ok": True, "closed": title, "method": "WM_CLOSE", "simulated": True}
+
+        if self.dry_run or sys.platform != "win32":
+            self._closed_titles.append(title)
+            return {"ok": True, "closed": title, "method": "WM_CLOSE", "simulated": True}
+
+        import ctypes
+        import time
+
+        WM_CLOSE = 0x0010
+        hwnd = target_window.get("hwnd")
+        if hwnd:
+            ctypes.windll.user32.PostMessageW(hwnd, WM_CLOSE, 0, 0)
+            time.sleep(0.2)
+            fg = self.get_active_window_info()
+            fg_title = str(fg.get("title", ""))
+            if re.search(r"(?:是否要儲存|是否儲存|儲存變更|save\s+changes|want\s+to\s+save)", fg_title, re.IGNORECASE):
+                return {
+                    "ok": False,
+                    "save_dialog_detected": True,
+                    "window": title,
+                    "dialog_title": fg_title,
+                    "message": f"關閉「{title}」後跳出存檔視窗「{fg_title}」，已停住不自動點選，請您決定。",
+                }
+            return {"ok": True, "closed": title, "method": "WM_CLOSE"}
+        return {"ok": False, "error": f"找不到視窗控制代碼：{title}"}
+
+    def close_window(self, window_title: str = "") -> dict[str, Any]:
+        """Close a window politely via WM_CLOSE (after GuardrailEngine has authorized it)."""
+        from jarvis.brain.guardrails import is_ldplayer_text
+
+        windows = self._enumerate_window_dicts()
+        target: dict[str, Any] | None = None
+        if window_title.strip():
+            kw = window_title.strip().lower()
+            for w in windows:
+                if kw in str(w.get("title", "")).lower():
+                    target = w
+                    break
+            if target is None:
+                target = {"title": window_title.strip(), "process_name": ""}
+        else:
+            target = self.get_active_window_info() or {"title": "前景視窗", "process_name": ""}
+
+        if is_ldplayer_text(f"{target.get('title', '')} {target.get('process_name', '')}"):
+            return {"ok": False, "blocked": True, "error": "紅線攔截：完全禁止關閉雷電模擬器"}
+
+        return self._send_wm_close(target)
+
+    def close_all_windows(self, confirmed_unsaved: bool = False) -> dict[str, Any]:
+        """Close all normal windows via WM_CLOSE, ALWAYS skip LDPlayer, and batch unsaved windows into one prompt."""
+        from jarvis.brain.guardrails import RiskLevel, is_ldplayer_text
+
+        windows = self._enumerate_window_dicts()
+        closed: list[str] = []
+        skipped_ldplayer: list[str] = []
+        needs_confirm: list[dict[str, Any]] = []
+        save_dialogs: list[str] = []
+
+        for w in windows:
+            title = str(w.get("title", ""))
+            proc = str(w.get("process_name", ""))
+            if is_ldplayer_text(f"{title} {proc}"):
+                skipped_ldplayer.append(title)
+                continue
+            if self.guardrails is not None and not confirmed_unsaved:
+                lvl, reason = self.guardrails.evaluate_window_close(w)
+                if lvl == RiskLevel.BLOCKED:
+                    continue
+                if lvl == RiskLevel.CONFIRM_REQUIRED:
+                    needs_confirm.append({"window": w, "title": title, "reason": reason})
+                    continue
+
+            res = self._send_wm_close(w)
+            if res.get("save_dialog_detected"):
+                save_dialogs.append(title)
+                break
+            if res.get("ok"):
+                closed.append(title)
+
+        if needs_confirm and self.guardrails is not None and not confirmed_unsaved:
+            titles_str = "、".join(item["title"] for item in needs_confirm)
+            # Register ONE batched PendingApproval for all remaining unsaved windows
+            import time as _time
+            import uuid as _uuid
+            from jarvis.brain.guardrails import PendingApproval
+
+            aid = f"chk-{_uuid.uuid4().hex[:6]}"
+            now = _time.monotonic()
+            self.guardrails._pending[aid] = PendingApproval(
+                approval_id=aid,
+                tool_name="close_all_windows",
+                args={"confirmed_unsaved": True},
+                reason=f"一次關閉其餘可能尚未存檔的視窗：{titles_str}",
+                created_at=now,
+                ready_after=now + 3600.0,
+                expires_at=now + self.guardrails.confirm_timeout_seconds + 30.0,
+                prompt_spoken=False,
+            )
+            self.guardrails._pending_order.append(aid)
+            return {
+                "closed": closed,
+                "skipped_ldplayer": skipped_ldplayer,
+                "awaiting_mic_confirmation": True,
+                "approval_id": aid,
+                "pending_unsaved_windows": [item["title"] for item in needs_confirm],
+                "message": f"已先關閉 {len(closed)} 個一般視窗（雷電模擬器已跳過）；尚有未確認存檔的視窗（{titles_str}），請說明後等老闆說「確認」再一起關閉。",
+            }
+
+        return {
+            "closed": closed,
+            "skipped_ldplayer": skipped_ldplayer,
+            "save_dialogs": save_dialogs,
+            "message": f"已正常關閉 {len(closed)} 個視窗。",
+        }
+
     def list_windows(self) -> dict[str, Any]:
         """List currently open desktop windows."""
+        wins = self._enumerate_window_dicts()
+        if wins:
+            titles = [str(w["title"]) for w in wins]
+            return {"windows": titles[:30], "count": len(titles)}
         if self.dry_run or sys.platform != "win32":
             return {"windows": [], "note": "視窗列舉需在 Windows 桌面環境執行"}
         try:
@@ -370,7 +620,12 @@ class WindowsSystemController:
             return {"windows": [], "error": str(exc)}
 
     def focus_or_snap_window(self, title_keyword: str, layout: str = "focus") -> dict[str, Any]:
-        """Focus, maximize, minimize, or snap a window left/right on Windows."""
+        """Focus, maximize, minimize, or snap a window left/right on Windows (LDPlayer blocked)."""
+        from jarvis.brain.guardrails import is_ldplayer_text
+
+        if is_ldplayer_text(title_keyword):
+            return {"ok": False, "blocked": True, "error": "紅線攔截：完全禁止切換或操作雷電模擬器"}
+
         layout = layout.strip().lower()
         if self.dry_run or sys.platform != "win32":
             return {
@@ -383,9 +638,12 @@ class WindowsSystemController:
             import pyautogui  # type: ignore
             import pygetwindow as gw  # type: ignore
 
-            matches = [w for w in gw.getAllWindows() if title_keyword.lower() in w.title.lower()]
+            matches = [
+                w for w in gw.getAllWindows()
+                if title_keyword.lower() in w.title.lower() and not is_ldplayer_text(w.title)
+            ]
             if not matches:
-                return {"found": False, "message": f"找不到標題包含「{title_keyword}」的視窗"}
+                return {"found": False, "message": f"找不到標題包含「{title_keyword}」的可操作視窗"}
             win = matches[0]
             if win.isMinimized:
                 win.restore()

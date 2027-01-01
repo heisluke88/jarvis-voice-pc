@@ -1,16 +1,18 @@
-"""Asynchronous task router, background job manager, voice emergency stop, and approval executor."""
+"""Asynchronous task router, background job manager, voice emergency stop, and mic-confirm executor."""
 
 from __future__ import annotations
 
 import asyncio
 import json
+import time
 import uuid
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
-from jarvis.brain.guardrails import GuardrailEngine
+from jarvis.brain.guardrails import GuardrailEngine, MicConfirmationToken
 
 
 class TaskStatus(str, Enum):
@@ -48,10 +50,13 @@ class BackgroundTask:
 
 ToolCallable = Callable[..., Awaitable[Any] | Any]
 ProgressNotifier = Callable[[str], Awaitable[None]]
+ActionObserver = Callable[[dict[str, Any]], None]
+
+MAX_FINISHED_TASK_HISTORY = 200
 
 
 class TaskRouter:
-    """Dispatches tool calls through GuardrailEngine and tracks async background jobs."""
+    """Dispatches tool calls through GuardrailEngine, keeps running jobs alive on barge-in, and prevents leaks."""
 
     def __init__(
         self,
@@ -59,15 +64,45 @@ class TaskRouter:
         emergency_stop_event: asyncio.Event | None = None,
         progress_notifier: ProgressNotifier | None = None,
         progress_interval_seconds: int = 0,
+        action_observer: ActionObserver | None = None,
     ) -> None:
         self.guardrails = guardrails
         self.emergency_stop_event = emergency_stop_event or asyncio.Event()
         self._progress_notifier = progress_notifier
         self.progress_interval_seconds = max(0, int(progress_interval_seconds))
+        self._action_observer = action_observer
         self._tools: dict[str, ToolCallable] = {}
         self._background_tools: set[str] = set()
-        self._tasks: dict[str, BackgroundTask] = {}
+        self._tasks: OrderedDict[str, BackgroundTask] = OrderedDict()
         self._in_flight_signatures: dict[str, str] = {}
+        self._barge_in_recent_completed: dict[str, tuple[float, dict[str, Any]]] = {}
+        self._interrupted_window_until: float = 0.0
+
+    def set_action_observer(self, observer: ActionObserver | None) -> None:
+        self._action_observer = observer
+
+    def _emit_action(self, payload: dict[str, Any]) -> None:
+        if self._action_observer is not None:
+            try:
+                self._action_observer(payload)
+            except Exception:
+                pass
+
+    def notify_speech_interrupted(self, dedup_window_seconds: float = 5.0) -> None:
+        """Called on user barge-in: speech stops, in-flight jobs CONTINUE, and recent actions aren't re-run."""
+        self._interrupted_window_until = time.monotonic() + max(0.0, dedup_window_seconds)
+
+    def _prune_task_history(self) -> None:
+        """Keep finished task history bounded so 8-hour+ sessions never leak memory."""
+        while len(self._tasks) > MAX_FINISHED_TASK_HISTORY:
+            oldest_key = next(iter(self._tasks))
+            if self._tasks[oldest_key].status == TaskStatus.RUNNING:
+                break
+            self._tasks.pop(oldest_key, None)
+        now = time.monotonic()
+        expired_sigs = [k for k, (ts, _) in self._barge_in_recent_completed.items() if now - ts > 15.0]
+        for k in expired_sigs:
+            self._barge_in_recent_completed.pop(k, None)
 
     def register_tool(
         self,
@@ -116,7 +151,7 @@ class TaskRouter:
         return {"status": "cancelled", "task_id": task_id, "message": f"已中止任務 {task_id}"}
 
     def cancel_all(self) -> int:
-        """Immediately cancel all running background tasks (emergency stop)."""
+        """Immediately cancel all running background tasks (triggered ONLY by '停' / '全部停下來', NOT barge-in)."""
         self.emergency_stop_event.set()
         cancelled = 0
         for task in self._tasks.values():
@@ -130,30 +165,28 @@ class TaskRouter:
         return cancelled
 
     def emergency_stop_all(self) -> dict[str, Any]:
-        """Hands-free voice tool to trigger emergency stop without touching the keyboard."""
         count = self.cancel_all()
         return {
             "status": "emergency_stopped",
             "cancelled_tasks": count,
-            "message": f"已緊急停止所有操作（共中止 {count} 個背景任務）。說『解除緊急停止』即可恢復。",
+            "message": f"已停止所有進行中的動作（共中止 {count} 個背景任務）。",
         }
 
     def resume_after_emergency_stop(self) -> dict[str, Any]:
-        """Hands-free voice tool to clear the emergency stop latch."""
         self.reset_emergency_stop()
-        return {"status": "resumed", "message": "已解除緊急停止狀態，隨時聽候指令。"}
+        return {"status": "resumed", "message": "已解除停止鎖定，隨時聽候指令。"}
 
     def reset_emergency_stop(self) -> None:
         self.emergency_stop_event.clear()
 
-    async def approve_pending_action(
+    async def execute_confirmed_by_mic(
         self,
-        approval_id: str,
-        passphrase: str,
+        token: MicConfirmationToken,
+        approval_id: str | None = None,
         on_background_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Verify spoken passphrase and execute a previously paused Level 2 action."""
-        ok, msg, pending = self.guardrails.verify_pending_approval(approval_id, passphrase)
+        """Execute ONE pending red-line action after verifying an unforgeable mic-audio '確認' token."""
+        ok, msg, pending = self.guardrails.verify_mic_confirmation(token, approval_id=approval_id)
         if not ok or pending is None:
             return {"status": "denied", "message": msg}
         return await self._execute_authorized(
@@ -175,6 +208,14 @@ class TaskRouter:
     ) -> dict[str, Any]:
         """Authorize and execute a registered tool (inline or as a tracked background job)."""
         args = dict(args or {})
+        self._prune_task_history()
+
+        # Hard-block any AI attempt to self-approve pending actions
+        if tool_name in {"approve_pending_action", "confirm_pending_action"}:
+            dec = await self.guardrails.authorize(tool_name, args)
+            res = {"status": "blocked", "risk_level": dec.risk_level.value, "reason": dec.reason}
+            self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": res})
+            return res
 
         safe_during_halt = {
             "cancel_task",
@@ -186,7 +227,7 @@ class TaskRouter:
         if self.emergency_stop_event.is_set() and tool_name not in safe_during_halt:
             return {
                 "status": "halted",
-                "message": "緊急停止狀態已啟動，請先說『解除緊急停止』後再執行新任務。",
+                "message": "目前已停止動作；若要執行新指令請直接再說一次或說『恢復執行』。",
             }
 
         if tool_name not in self._tools:
@@ -194,27 +235,35 @@ class TaskRouter:
 
         sig = self._signature(tool_name, args)
         existing_id = self._in_flight_signatures.get(sig)
-        if existing_id and existing_id in self._tasks and self._tasks[existing_id].status == TaskStatus.RUNNING:
-            return {
-                "status": "duplicate_ignored",
-                "task_id": existing_id,
-                "message": f"相同任務（{existing_id}）已在背景執行中，略過重複呼叫。",
-            }
+        if existing_id:
+            if existing_id == "inline" or (
+                existing_id in self._tasks and self._tasks[existing_id].status == TaskStatus.RUNNING
+            ):
+                return {
+                    "status": "duplicate_ignored",
+                    "task_id": existing_id,
+                    "message": f"相同動作（{tool_name}）正在執行中，不重複觸發。",
+                }
 
         decision = await self.guardrails.authorize(tool_name, args)
         if not decision.allowed:
-            if decision.confirmation_method == "pending_voice_passphrase":
-                return {
-                    "status": "awaiting_voice_passphrase",
+            if decision.confirmation_method == "awaiting_mic_confirm":
+                res = {
+                    "status": "awaiting_mic_confirmation",
                     "approval_id": decision.pending_approval_id,
                     "risk_level": decision.risk_level.value,
                     "reason": decision.reason,
+                    "expires_in_seconds": self.guardrails.confirm_timeout_seconds,
                 }
-            return {
+                self._emit_action({"phase": "awaiting_confirmation", "tool": tool_name, "args": args, "result": res})
+                return res
+            res = {
                 "status": "denied" if decision.confirmation_method == "denied" else "blocked",
                 "risk_level": decision.risk_level.value,
                 "reason": decision.reason,
             }
+            self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": res})
+            return res
 
         return await self._execute_authorized(
             tool_name,
@@ -236,15 +285,23 @@ class TaskRouter:
             return self._spawn_background(tool_name, args, sig, handler, on_background_complete)
 
         self._in_flight_signatures[sig] = "inline"
+        self._emit_action({"phase": "starting", "tool": tool_name, "args": args})
         try:
             res = handler(**args)
             if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
                 res = await res
-            return {"status": "ok", "result": res}
+            out = {"status": "ok", "result": res}
+            self._barge_in_recent_completed[sig] = (time.monotonic(), out)
+            self._emit_action({"phase": "completed", "tool": tool_name, "args": args, "result": out})
+            return out
         except asyncio.CancelledError:
-            return {"status": "cancelled", "message": f"工具 {tool_name} 已中止"}
+            out = {"status": "cancelled", "message": f"工具 {tool_name} 已中止"}
+            self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "result": out})
+            return out
         except Exception as exc:
-            return {"status": "error", "message": str(exc)}
+            out = {"status": "error", "message": str(exc)}
+            self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "result": out})
+            return out
         finally:
             self._in_flight_signatures.pop(sig, None)
 
@@ -260,6 +317,7 @@ class TaskRouter:
         bg = BackgroundTask(task_id=task_id, tool_name=tool_name, args=args)
         self._tasks[task_id] = bg
         self._in_flight_signatures[sig] = task_id
+        self._emit_action({"phase": "starting", "tool": tool_name, "args": args, "task_id": task_id})
 
         async def _runner() -> None:
             progress_reporter = asyncio.create_task(self._report_progress_loop(bg))
@@ -273,18 +331,23 @@ class TaskRouter:
                 bg.result = res
                 bg.status = TaskStatus.COMPLETED
                 bg.progress_note = "已完成"
+                self._barge_in_recent_completed[sig] = (time.monotonic(), {"status": "ok", "result": res})
+                self._emit_action({"phase": "completed", "tool": tool_name, "args": args, "task_id": task_id, "result": res})
             except asyncio.CancelledError:
                 bg.status = TaskStatus.CANCELLED
                 bg.progress_note = "已由使用者中止"
+                self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "task_id": task_id, "error": "cancelled"})
                 raise
             except Exception as exc:
                 bg.status = TaskStatus.FAILED
                 bg.error = str(exc)
                 bg.progress_note = f"執行失敗：{exc}"
+                self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "task_id": task_id, "error": str(exc)})
             finally:
                 bg.finished_at = datetime.now(timezone.utc).isoformat()
                 self._in_flight_signatures.pop(sig, None)
                 progress_reporter.cancel()
+                self._prune_task_history()
                 if on_complete:
                     try:
                         await on_complete(bg)
@@ -295,7 +358,7 @@ class TaskRouter:
         return {
             "status": "started_in_background",
             "task_id": task_id,
-            "message": f"任務 {task_id} 已在背景啟動，完成後會通知你。",
+            "message": f"任務 {task_id} 已在背景啟動，我查一下，完成後馬上向您報告。",
         }
 
     async def _report_progress_loop(self, bg: BackgroundTask) -> None:

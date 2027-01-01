@@ -43,7 +43,7 @@ def register_all_tools(
     )
     router.register_tool(
         "forget_fact",
-        lambda key: {"deleted": memory.forget(key), "key": key},
+        lambda key="last": memory.forget_topic(key),
     )
     router.register_tool("list_habits", lambda limit=8: memory.get_top_habits(limit=limit))
     router.register_tool("list_background_tasks", router.list_tasks)
@@ -52,7 +52,6 @@ def register_all_tools(
     router.register_tool("emergency_stop_all", router.emergency_stop_all)
     router.register_tool("resume_after_emergency_stop", router.resume_after_emergency_stop)
     router.register_tool("list_pending_approvals", router.guardrails.list_pending_approvals)
-    router.register_tool("approve_pending_action", router.approve_pending_action)
     router.register_tool("deny_pending_action", router.guardrails.deny_pending_approval)
 
     # 2. Hands-free direct voice keyboard & mouse replacement (instant!)
@@ -72,6 +71,8 @@ def register_all_tools(
     router.register_tool("search_web", windows_sys.search_web)
     router.register_tool("list_windows", windows_sys.list_windows)
     router.register_tool("focus_or_snap_window", windows_sys.focus_or_snap_window)
+    router.register_tool("close_window", windows_sys.close_window)
+    router.register_tool("close_all_windows", windows_sys.close_all_windows)
     router.register_tool("set_volume", windows_sys.set_volume)
     router.register_tool("get_clipboard", windows_sys.get_clipboard)
     router.register_tool("set_clipboard", windows_sys.set_clipboard)
@@ -183,35 +184,25 @@ def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
             },
             ["start_cell", "end_cell"],
         ),
-        # --- Hands-Free Safety Approvals & Voice Emergency Brake ---
-        _fn(
-            "approve_pending_action",
-            "當高風險操作回傳 awaiting_voice_passphrase 且使用者親口說出安全口令後，呼叫此工具驗證口令並執行該動作。",
-            {
-                "approval_id": {"type": "STRING", "description": "待確認項目編號，例如 apr-1a2b3c"},
-                "passphrase": {"type": "STRING", "description": "使用者親口說出的安全口令（絕不可自行猜測）"},
-            },
-            ["approval_id", "passphrase"],
-        ),
+        # --- Hands-Free Safety Cancellations & Voice Emergency Brake (Confirmation is mic-only, NOT an AI tool!) ---
         _fn(
             "deny_pending_action",
-            "當使用者拒絕或取消待確認的高風險操作時呼叫。",
-            {"approval_id": {"type": "STRING", "description": "待確認項目編號"}},
-            ["approval_id"],
+            "當使用者拒絕或說不要、取消待確認的高風險操作時呼叫。",
+            {"approval_id": {"type": "STRING", "description": "選填：待確認項目編號"}},
         ),
-        _fn("list_pending_approvals", "查詢目前等待使用者語音授權的高風險項目清單。"),
-        _fn("emergency_stop_all", "純語音緊急煞車：當使用者說『全部停下來』『緊急停止』時立即中止所有背景與 GUI 任務。"),
-        _fn("resume_after_emergency_stop", "解除緊急停止鎖定，恢復接受新操作指令。"),
+        _fn("list_pending_approvals", "查詢目前等待老闆麥克風語音「確認」的高風險項目清單。"),
+        _fn("emergency_stop_all", "純語音緊急煞車：當使用者說『停』『全部停下來』時立即中止所有進行中的背景與 GUI 任務。"),
+        _fn("resume_after_emergency_stop", "解除停止鎖定，恢復接受新操作指令。"),
         # --- Cognitive / Memory / Orchestration ---
         _fn("get_current_time", "取得目前本地日期與時間。"),
         _fn("get_system_status", "查詢目前電腦作業系統、工作目錄與剩餘磁碟空間。"),
         _fn(
             "remember_fact",
-            "將使用者的偏好、常用路徑、聯絡人或工作習慣存入長期記憶。",
+            "當使用者說『記住……』時，將重要事項、偏好、常用路徑或工作設定永久存入長期記憶（若新說法與舊紀錄不同，自動覆蓋更新）。",
             {
-                "key": {"type": "STRING", "description": "記憶唯一鍵名"},
-                "content": {"type": "STRING", "description": "要記住的完整內容"},
-                "category": {"type": "STRING", "description": "preference, path, app, contact, workflow, note"},
+                "key": {"type": "STRING", "description": "記憶主題鍵名"},
+                "content": {"type": "STRING", "description": "要永久記住的完整內容"},
+                "category": {"type": "STRING", "description": "preference, path, app, workflow, note"},
                 "importance": {"type": "INTEGER", "description": "重要度 1-5"},
             },
             ["key", "content"],
@@ -220,15 +211,15 @@ def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
             "recall_memory",
             "搜尋先前儲存的長期記憶與個人偏好。",
             {
-                "query": {"type": "STRING", "description": "關鍵字（留空則回傳最重要的記憶）"},
+                "query": {"type": "STRING", "description": "關鍵字（留空則回傳最新且重要的記憶）"},
                 "category": {"type": "STRING", "description": "選填分類過濾"},
                 "limit": {"type": "INTEGER", "description": "回傳筆數上限"},
             },
         ),
         _fn(
             "forget_fact",
-            "刪除指定鍵名的長期記憶。",
-            {"key": {"type": "STRING", "description": "要刪除的記憶鍵名"}},
+            "當使用者說『忘掉……』或『把剛剛那個忘掉』時，從資料庫徹底刪除該記憶與相關對話紀錄。",
+            {"key": {"type": "STRING", "description": "要忘掉的主題關鍵字；若指剛剛那一筆請填 last"}},
             ["key"],
         ),
         _fn("list_habits", "查詢系統統計出使用者最常執行的習慣操作。"),
@@ -279,12 +270,23 @@ def build_jarvis_tool_declarations() -> list[dict[str, Any]]:
         _fn("list_windows", "列出目前 Windows 桌面上所有開啟的視窗標題。"),
         _fn(
             "focus_or_snap_window",
-            "切換、最大化、最小化或左右貼齊指定視窗。",
+            "切換、最大化、最小化或左右貼齊指定視窗（嚴禁用於雷電模擬器）。",
             {
                 "title_keyword": {"type": "STRING", "description": "視窗標題關鍵字"},
                 "layout": {"type": "STRING", "description": "focus, maximize, minimize, left, right"},
             },
             ["title_keyword"],
+        ),
+        _fn(
+            "close_window",
+            "正常關閉（WM_CLOSE）指定視窗或目前視窗；若該視窗未存檔會先回報等待老闆說「確認」。",
+            {
+                "window_title": {"type": "STRING", "description": "選填：要關閉的視窗標題關鍵字"},
+            },
+        ),
+        _fn(
+            "close_all_windows",
+            "正常關閉所有一般視窗（自動跳過雷電模擬器，若有未存檔視窗會保留並一次彙整詢問老闆確認）。",
         ),
         _fn(
             "set_volume",

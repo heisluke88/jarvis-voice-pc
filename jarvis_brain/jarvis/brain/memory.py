@@ -1,18 +1,20 @@
-"""Persistent long-term memory and habit learning engine backed by SQLite."""
+"""Persistent long-term memory, 7-day rolling conversation recall, and PII-safe context builder."""
 
 from __future__ import annotations
 
 import json
 import sqlite3
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
+
+from jarvis.brain.privacy import PrivacyRedactor
 
 
 @dataclass
 class MemoryEntry:
-    """A structured long-term memory item."""
+    """A structured permanent memory item ('記住' items never expire)."""
 
     id: int
     category: str
@@ -35,21 +37,36 @@ class MemoryEntry:
 
 
 class MemoryStore:
-    """SQLite-backed long-term memory, workflow presets, and habit tracker.
+    """SQLite-backed memory engine (Archi 1.6):
 
-    Supports both FTS5 search (fast for English/tokenized terms) and substring
-    fallback search (reliable for Traditional Chinese queries without spaces).
+    - Permanent `memories` ('記住' items stay forever unless '忘掉' is requested).
+    - Rolling 7-day `conversation_log` recall across app restarts and next-day launches.
+    - Newer statements override older statements (chronological updated_at precedence).
+    - True deletion on `forget` / `forget_topic` across both `memories` and `conversation_log`.
+    - Built-in PII scrubbing (`PrivacyRedactor`) before any stored text is sent back to Google.
     """
 
-    def __init__(self, db_path: str | Path) -> None:
+    def __init__(
+        self,
+        db_path: str | Path,
+        sensitive_names_file: str | Path | None = None,
+    ) -> None:
         self.db_path = Path(db_path)
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self.sensitive_names_file = (
+            Path(sensitive_names_file)
+            if sensitive_names_file
+            else self.db_path.parent / "sensitive_names.txt"
+        )
+        self._conn: sqlite3.Connection | None = None
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(self.db_path)
-        conn.row_factory = sqlite3.Row
-        return conn
+        if self._conn is None:
+            conn = sqlite3.connect(self.db_path, check_same_thread=False)
+            conn.row_factory = sqlite3.Row
+            self._conn = conn
+        return self._conn
 
     def _init_db(self) -> None:
         with self._connect() as conn:
@@ -110,6 +127,8 @@ class MemoryStore:
                     content TEXT NOT NULL,
                     created_at TEXT NOT NULL
                 );
+
+                CREATE INDEX IF NOT EXISTS idx_conv_created ON conversation_log(created_at);
                 """
             )
 
@@ -137,10 +156,12 @@ class MemoryStore:
         tags: list[str] | None = None,
         importance: int = 3,
     ) -> MemoryEntry:
-        """Insert or update a named memory item."""
+        """Insert or update a permanent memory item (newer statement overwrites older)."""
         now = self._now_iso()
         tags_json = json.dumps(tags or [], ensure_ascii=False)
         clamped_importance = max(1, min(5, int(importance)))
+        clean_key = key.strip()
+        clean_content = content.strip()
 
         with self._connect() as conn:
             conn.execute(
@@ -154,25 +175,79 @@ class MemoryStore:
                     importance = excluded.importance,
                     updated_at = excluded.updated_at
                 """,
-                (category.strip(), key.strip(), content.strip(), tags_json, clamped_importance, now, now),
+                (category.strip(), clean_key, clean_content, tags_json, clamped_importance, now, now),
             )
-            row = conn.execute("SELECT * FROM memories WHERE key = ?", (key.strip(),)).fetchone()
+            row = conn.execute("SELECT * FROM memories WHERE key = ?", (clean_key,)).fetchone()
         assert row is not None
         return self._row_to_entry(row)
 
     def forget(self, key: str) -> bool:
-        """Delete a memory item by key."""
+        """Truly delete matching memory items AND matching conversation_log traces.
+
+        Supports exact key, keyword/topic substring, or 'last'/'這個'/'剛剛那個' for the latest item.
+        """
+        res = self.forget_topic(key)
+        return res["deleted_count"] > 0
+
+    def forget_topic(self, target: str) -> dict[str, Any]:
+        """Truly delete a topic from both `memories` and `conversation_log`."""
+        q = (target or "").strip()
+        pronouns = {"", "last", "latest", "這個", "那件", "那個", "剛剛那個", "剛剛說的", "剛剛講的", "這件事"}
+        deleted_keys: list[str] = []
+        deleted_turns = 0
+
         with self._connect() as conn:
-            cursor = conn.execute("DELETE FROM memories WHERE key = ?", (key.strip(),))
-            return cursor.rowcount > 0
+            if q.lower() in pronouns:
+                row = conn.execute(
+                    "SELECT id, key, content FROM memories ORDER BY updated_at DESC, id DESC LIMIT 1"
+                ).fetchone()
+                if row is not None:
+                    deleted_keys.append(str(row["key"]))
+                    topic_snippet = str(row["key"]).strip()
+                    conn.execute("DELETE FROM memories WHERE id = ?", (int(row["id"]),))
+                    if topic_snippet:
+                        cur = conn.execute(
+                            "DELETE FROM conversation_log WHERE content LIKE ?",
+                            (f"%{topic_snippet}%",),
+                        )
+                        deleted_turns += cur.rowcount
+                else:
+                    # Delete the most recent non-command conversation exchange
+                    recent_rows = conn.execute(
+                        "SELECT id FROM conversation_log ORDER BY id DESC LIMIT 2"
+                    ).fetchall()
+                    for rr in recent_rows:
+                        conn.execute("DELETE FROM conversation_log WHERE id = ?", (int(rr["id"]),))
+                        deleted_turns += 1
+            else:
+                like_pat = f"%{q}%"
+                matched = conn.execute(
+                    "SELECT id, key FROM memories WHERE key = ? OR key LIKE ? OR content LIKE ? OR tags_json LIKE ?",
+                    (q, like_pat, like_pat, like_pat),
+                ).fetchall()
+                for m in matched:
+                    deleted_keys.append(str(m["key"]))
+                    conn.execute("DELETE FROM memories WHERE id = ?", (int(m["id"]),))
+                cur = conn.execute(
+                    "DELETE FROM conversation_log WHERE content LIKE ?",
+                    (like_pat,),
+                )
+                deleted_turns += cur.rowcount
+
+        return {
+            "deleted": bool(deleted_keys or deleted_turns),
+            "deleted_count": len(deleted_keys) + deleted_turns,
+            "deleted_keys": deleted_keys,
+            "deleted_turns": deleted_turns,
+        }
 
     def recall(
         self,
         query: str = "",
         category: str | None = None,
-        limit: int = 10,
+        limit: int = 15,
     ) -> list[MemoryEntry]:
-        """Search memories using FTS5 first, then CJK-friendly substring fallback."""
+        """Search permanent memories (ordered newest updated_at first so newer overrides older)."""
         clean_query = query.strip()
         with self._connect() as conn:
             if not clean_query:
@@ -181,7 +256,7 @@ class MemoryStore:
                         """
                         SELECT * FROM memories
                         WHERE category = ?
-                        ORDER BY importance DESC, updated_at DESC
+                        ORDER BY updated_at DESC, importance DESC, id DESC
                         LIMIT ?
                         """,
                         (category, limit),
@@ -190,7 +265,7 @@ class MemoryStore:
                     rows = conn.execute(
                         """
                         SELECT * FROM memories
-                        ORDER BY importance DESC, updated_at DESC
+                        ORDER BY updated_at DESC, importance DESC, id DESC
                         LIMIT ?
                         """,
                         (limit,),
@@ -198,7 +273,6 @@ class MemoryStore:
                 return [self._row_to_entry(r) for r in rows]
 
             rows: list[sqlite3.Row] = []
-            # Attempt FTS5 match first (escaped as phrase to avoid syntax errors).
             escaped = clean_query.replace('"', '""')
             try:
                 if category:
@@ -207,7 +281,7 @@ class MemoryStore:
                         SELECT m.* FROM memories m
                         JOIN memories_fts f ON m.id = f.rowid
                         WHERE memories_fts MATCH ? AND m.category = ?
-                        ORDER BY m.importance DESC, m.updated_at DESC
+                        ORDER BY m.updated_at DESC, m.importance DESC
                         LIMIT ?
                         """,
                         (f'"{escaped}"', category, limit),
@@ -218,7 +292,7 @@ class MemoryStore:
                         SELECT m.* FROM memories m
                         JOIN memories_fts f ON m.id = f.rowid
                         WHERE memories_fts MATCH ?
-                        ORDER BY m.importance DESC, m.updated_at DESC
+                        ORDER BY m.updated_at DESC, m.importance DESC
                         LIMIT ?
                         """,
                         (f'"{escaped}"', limit),
@@ -229,14 +303,13 @@ class MemoryStore:
             if rows:
                 return [self._row_to_entry(r) for r in rows]
 
-            # Fallback substring search (critical for Chinese queries without spaces).
             like_pattern = f"%{clean_query}%"
             if category:
                 rows = conn.execute(
                     """
                     SELECT * FROM memories
                     WHERE category = ? AND (key LIKE ? OR content LIKE ? OR tags_json LIKE ?)
-                    ORDER BY importance DESC, updated_at DESC
+                    ORDER BY updated_at DESC, importance DESC
                     LIMIT ?
                     """,
                     (category, like_pattern, like_pattern, like_pattern, limit),
@@ -246,7 +319,7 @@ class MemoryStore:
                     """
                     SELECT * FROM memories
                     WHERE key LIKE ? OR content LIKE ? OR tags_json LIKE ?
-                    ORDER BY importance DESC, updated_at DESC
+                    ORDER BY updated_at DESC, importance DESC
                     LIMIT ?
                     """,
                     (like_pattern, like_pattern, like_pattern, limit),
@@ -259,9 +332,8 @@ class MemoryStore:
         target: str,
         hour: int | None = None,
     ) -> None:
-        """Record an action occurrence to learn user habits over time."""
         now = datetime.now(timezone.utc)
-        hour_bucket = (datetime.now().hour if hour is None else hour) // 4 * 4  # 4-hour buckets
+        hour_bucket = (datetime.now().hour if hour is None else hour) // 4 * 4
         with self._connect() as conn:
             conn.execute(
                 """
@@ -275,7 +347,6 @@ class MemoryStore:
             )
 
     def get_top_habits(self, limit: int = 8, hour: int | None = None) -> list[dict[str, Any]]:
-        """Return the user's most frequent actions (optionally filtered by current time bucket)."""
         with self._connect() as conn:
             if hour is not None:
                 bucket = (hour // 4) * 4
@@ -302,37 +373,95 @@ class MemoryStore:
                 ).fetchall()
         return [dict(r) for r in rows]
 
-    def log_turn(self, role: str, content: str) -> None:
-        """Append a conversation transcript line for context continuity."""
+    def log_turn(self, role: str, content: str, created_at: str | None = None) -> None:
+        """Append a complete sentence/turn transcript line for 7-day continuity."""
+        cleaned = content.strip()
+        if not cleaned:
+            return
+        ts = created_at or self._now_iso()
         with self._connect() as conn:
             conn.execute(
                 "INSERT INTO conversation_log (role, content, created_at) VALUES (?, ?, ?)",
-                (role, content, self._now_iso()),
+                (role, cleaned, ts),
             )
 
-    def get_recent_turns(self, limit: int = 12) -> list[dict[str, str]]:
+    def prune_old_turns(self, retention_days: int = 7) -> int:
+        """Remove rolling conversation_log entries older than `retention_days` (permanent memories stay)."""
+        cutoff = (datetime.now(timezone.utc) - timedelta(days=max(1, retention_days))).isoformat()
         with self._connect() as conn:
-            rows = conn.execute(
-                "SELECT role, content, created_at FROM conversation_log ORDER BY id DESC LIMIT ?",
-                (limit,),
-            ).fetchall()
+            cur = conn.execute("DELETE FROM conversation_log WHERE created_at < ?", (cutoff,))
+            return cur.rowcount
+
+    def get_recent_turns(
+        self,
+        limit: int = 20,
+        within_days: int | None = 7,
+    ) -> list[dict[str, str]]:
+        """Return recent conversation turns within the 7-day window in chronological order."""
+        if limit <= 0:
+            return []
+        with self._connect() as conn:
+            if within_days is not None and within_days > 0:
+                cutoff = (datetime.now(timezone.utc) - timedelta(days=within_days)).isoformat()
+                rows = conn.execute(
+                    """
+                    SELECT role, content, created_at
+                    FROM conversation_log
+                    WHERE created_at >= ?
+                    ORDER BY id DESC
+                    LIMIT ?
+                    """,
+                    (cutoff, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT role, content, created_at FROM conversation_log ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
         return [dict(r) for r in reversed(rows)]
 
-    def build_context_summary(self, max_memories: int = 12, max_habits: int = 6) -> str:
-        """Build a compact context block for injection into Jarvis's system prompt."""
+    def build_context_summary(
+        self,
+        max_memories: int = 20,
+        max_habits: int = 6,
+        recent_turns_limit: int = 20,
+        retention_days: int = 7,
+        redact_for_google: bool = True,
+    ) -> str:
+        """Build a PII-redacted context summary (permanent memories + 7-day dialogue highlights)."""
+        redactor = (
+            PrivacyRedactor(sensitive_file=self.sensitive_names_file)
+            if redact_for_google
+            else None
+        )
+
+        def _clean(val: str) -> str:
+            return redactor.redact(val) if redactor else val
+
         memories = self.recall(limit=max_memories)
         habits = self.get_top_habits(limit=max_habits)
+        recent_turns = self.get_recent_turns(limit=recent_turns_limit, within_days=retention_days)
         lines: list[str] = []
 
         if memories:
-            lines.append("【已知使用者記憶與偏好】")
+            lines.append("【永久記住的事項與偏好（越上面越新；若新舊不同一律以最新為準）】")
             for m in memories:
-                lines.append(f"- [{m.category}] {m.key}: {m.content}")
+                ts_short = m.updated_at[:16].replace("T", " ")
+                lines.append(
+                    f"- [{ts_short}] {_clean(m.key)}：{_clean(m.content)}"
+                )
+
+        if recent_turns:
+            lines.append(f"\n【最近 {retention_days} 天內對話重點紀錄（供接續上下文，嚴禁編造未出現的內容）】")
+            for t in recent_turns:
+                spk = "使用者" if t["role"] == "user" else "賈維斯"
+                ts_short = str(t.get("created_at", ""))[:16].replace("T", " ")
+                lines.append(f"- [{ts_short}] {spk}：{_clean(t['content'])}")
 
         if habits:
-            lines.append("\n【觀察到的常用習慣】")
+            lines.append("\n【常用操作習慣】")
             for h in habits:
                 cnt = h.get("total_count", h.get("count", 1))
-                lines.append(f"- {h['action_type']} -> {h['target']}（使用 {cnt} 次）")
+                lines.append(f"- {h['action_type']} -> {_clean(str(h['target']))}（{cnt} 次）")
 
-        return "\n".join(lines) if lines else "（尚無儲存的個人記憶，可透過 remember 工具逐步學習。）"
+        return "\n".join(lines) if lines else "（目前尚無歷史記憶或最近 7 天對話紀錄。）"

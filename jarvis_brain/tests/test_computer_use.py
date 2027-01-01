@@ -1,6 +1,5 @@
-"""Tests for Gemini Computer Use coordinate scaling, multi-step loop, and safety gates."""
+"""Tests for Gemini Computer Use coordinate scaling, multi-step loop, and Archi 1.6 red-line gates."""
 
-import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -79,15 +78,12 @@ async def test_computer_use_multi_step_success(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_computer_use_honors_safety_decision_denial(tmp_path: Path) -> None:
+async def test_computer_use_enforces_red_lines_on_every_step(tmp_path: Path) -> None:
     config = JarvisConfig(data_dir=tmp_path, gui_step_delay_seconds=0.01)
     driver = MockDesktopDriver()
+    guardrails = GuardrailEngine(audit_db_path=tmp_path / "audit.db")
 
-    async def deny_all(*args: Any) -> bool:
-        return False
-
-    guardrails = GuardrailEngine(audit_db_path=tmp_path / "audit.db", screen_confirm_cb=deny_all)
-
+    # Innocent-sounding initial goal, but step 1 attempts to click a payment button (or LDPlayer)
     risky_step = _make_response(
         [
             SimpleNamespace(
@@ -96,11 +92,7 @@ async def test_computer_use_honors_safety_decision_denial(tmp_path: Path) -> Non
                     args={
                         "x": 700,
                         "y": 800,
-                        "intent": "點擊確認付款按鈕",
-                        "safety_decision": {
-                            "decision": "require_confirmation",
-                            "explanation": "付款操作需要使用者確認",
-                        },
+                        "intent": "點擊立即付款按鈕",
                     },
                 ),
                 text=None,
@@ -110,7 +102,31 @@ async def test_computer_use_honors_safety_decision_denial(tmp_path: Path) -> Non
     fake_client = SimpleNamespace(models=_FakeModels([risky_step]))
     agent = ComputerUseAgent(config=config, driver=driver, guardrails=guardrails, genai_client=fake_client)
 
-    result = await agent.run_task("完成結帳")
+    result = await agent.run_task("幫我檢查網頁畫面")
     assert result["success"] is False
     assert result["aborted"] is True
+    assert driver.executed_actions == []
+    assert guardrails.has_pending_approval() is True
+
+    # LDPlayer attempt inside GUI step must be HARD BLOCKED with 0 actions
+    ld_step = _make_response(
+        [
+            SimpleNamespace(
+                function_call=SimpleNamespace(
+                    name="click",
+                    args={"x": 200, "y": 200, "intent": "點擊雷電模擬器視窗"},
+                ),
+                text=None,
+            )
+        ]
+    )
+    agent_ld = ComputerUseAgent(
+        config=config,
+        driver=driver,
+        guardrails=guardrails,
+        genai_client=SimpleNamespace(models=_FakeModels([ld_step])),
+    )
+    res_ld = await agent_ld.run_task("看一下左邊視窗")
+    assert res_ld["success"] is False
+    assert res_ld["aborted"] is True
     assert driver.executed_actions == []

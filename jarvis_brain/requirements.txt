@@ -8,6 +8,7 @@ httpx>=0.27.0
 # 語音與音訊 I/O（Windows 10/11）
 sounddevice>=0.5.0
 numpy>=1.26.0
+sherpa-onnx>=1.10.0
 openwakeword>=0.6.0
 
 # Windows 螢幕截圖、滑鼠鍵盤與系統控制
