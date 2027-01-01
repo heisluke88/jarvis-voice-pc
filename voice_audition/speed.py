@@ -6,8 +6,16 @@ from pathlib import Path
 import charon, voice_audition as va
 
 LITE = "gemini-3.8-flash-lite-tts"
-FAST = charon.STYLE + "，語速明快，句子之間停頓短，不拖"
-LINES = [("短句", "好的，先生，已經打開了。"), ("中句", "先生，今天有三件事要處理，第一件是下午兩點的會議。"), ("標準句", charon.TEXT)]
+STD = "gemini-3.8-flash-tts"
+S1 = charon.STYLE + "，語速明快，句子之間停頓短，不拖"
+S2 = charon.STYLE + "，正常說話速度，俐落不拖長音"
+S3 = charon.STYLE
+# 名稱、型號、口吻、文字、次數
+PLAN = [("短句_L", LITE, S1, "好的，先生，已經打開了。", 2), ("短句_S", STD, S1, "好的，先生，已經打開了。", 2),
+        ("中句_L", LITE, S1, "先生，今天有三件事要處理，第一件是下午兩點的會議。", 1), ("中句_S", STD, S1, "先生，今天有三件事要處理，第一件是下午兩點的會議。", 1),
+        ("標準_L_明快", LITE, S1, charon.TEXT, 2), ("標準_L_俐落", LITE, S2, charon.TEXT, 2),
+        ("標準_S_明快", STD, S1, charon.TEXT, 2), ("標準_S_俐落", STD, S2, charon.TEXT, 2), ("標準_S_原口吻", STD, S3, charon.TEXT, 2)]
+TOTAL = sum(x[4] for x in PLAN)
 OUT = Path(__file__).resolve().parent / "速度"
 
 def audio_bits(o):
@@ -20,9 +28,9 @@ def audio_bits(o):
     elif isinstance(o, list):
         for v in o: yield from audio_bits(v)
 
-def stream(key, text):
-    body = {"model": LITE, "stream": True, "input": [{"type": "user_input", "content": [{"type": "text", "text": text,
-            "annotations": [{"type": "speech_metadata", "style": FAST}]}]}], "response_format": {"type": "audio"},
+def stream(key, model, style, text):
+    body = {"model": model, "stream": True, "input": [{"type": "user_input", "content": [{"type": "text", "text": text,
+            "annotations": [{"type": "speech_metadata", "style": style}]}]}], "response_format": {"type": "audio"},
             "generation_config": {"speech_config": [{"voice": "Charon"}]}}
     req = urllib.request.Request(va.API + "/interactions?alt=sse", json.dumps(body).encode(), {"x-goog-api-key": key, "Content-Type": "application/json"})
     t = time.time(); first = None; buf = b""; kinds = {}
@@ -42,18 +50,18 @@ def stream(key, text):
 
 def main():
     key = va.get_key(); OUT.mkdir(exist_ok=True); info = {}; fails = []
-    for name, text in LINES:
-        for i in (1, 2, 3):
+    for name, model, style, text, times in PLAN:
+        for i in range(1, times + 1):
             n = f"{name}_{i}"
-            try: b, info[n] = stream(key, text); (OUT / f"{n}.wav").write_bytes(b)
+            try: b, info[n] = stream(key, model, style, text); (OUT / f"{n}.wav").write_bytes(b)
             except urllib.error.HTTPError as e: fails.append(f"{n}: {e.code} {e.read()[:250].decode('utf-8', 'replace')}")
             except Exception as e: fails.append(f"{n}: {type(e).__name__} {str(e).replace(key, '***')[:250]}")
     (OUT / "清單.json").write_text(json.dumps({"lines": info, "fails": fails}, ensure_ascii=False, indent=1), encoding="utf-8")
     with zipfile.ZipFile(OUT.parent / "速度.zip", "w", zipfile.ZIP_DEFLATED) as z:
         for p in sorted(OUT.glob("*")): z.write(p, p.name)
-    print(f"{'做好了' if len(info) == 9 else '沒做成'}：{len(info)}/9 段，失敗 {len(fails)} 個")
+    print(f"{'做好了' if len(info) == TOTAL else '沒做成'}：{len(info)}/{TOTAL} 段，失敗 {len(fails)} 個")
     for k, v in info.items(): print(f" {k}：第一聲 {v['first']} 秒，全部 {v['total']} 秒")
     for x in fails: print(" -", x)
-    return 0 if len(info) == 9 else 1
+    return 0 if len(info) == TOTAL else 1
 
 if __name__ == "__main__": sys.exit(main())
