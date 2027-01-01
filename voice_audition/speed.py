@@ -1,20 +1,14 @@
 # -*- coding: utf-8 -*-
-"""老闆選定新版 Charon（gemini-3.8-flash-lite-tts）。這支量兩件事：
-1. 邊產生邊收，第一聲要等幾秒；2. 用口吻設定讓語速跟舊版一樣。只產生檔案，不播放。用法：python speed.py"""
+"""老闆已選定 D3：新版 Charon（gemini-3.8-flash-lite-tts），口吻固定。這支只量邊產生邊收的等待時間。
+只產生檔案，不播放。用法：python speed.py"""
 import base64, json, sys, time, urllib.error, urllib.request, zipfile
 from pathlib import Path
 import charon, voice_audition as va
 
 LITE = "gemini-3.8-flash-lite-tts"
-STD = "gemini-3.8-flash-tts"
-S1 = charon.STYLE + "，語速明快，句子之間停頓短，不拖"
-S2 = charon.STYLE + "，正常說話速度，俐落不拖長音"
-S3 = charon.STYLE
-# 名稱、型號、口吻、文字、次數
-PLAN = [("短句_L", LITE, S1, "好的，先生，已經打開了。", 2), ("短句_S", STD, S1, "好的，先生，已經打開了。", 2),
-        ("中句_L", LITE, S1, "先生，今天有三件事要處理，第一件是下午兩點的會議。", 1), ("中句_S", STD, S1, "先生，今天有三件事要處理，第一件是下午兩點的會議。", 1),
-        ("標準_L_明快", LITE, S1, charon.TEXT, 2), ("標準_L_俐落", LITE, S2, charon.TEXT, 2),
-        ("標準_S_明快", STD, S1, charon.TEXT, 2), ("標準_S_俐落", STD, S2, charon.TEXT, 2), ("標準_S_原口吻", STD, S3, charon.TEXT, 2)]
+S = charon.STYLE      # 老闆聽過選定的口吻，不可以改
+PLAN = [("短句", LITE, S, "好的，先生，已經打開了。", 3), ("中句", LITE, S, "先生，今天有三件事要處理，第一件是下午兩點的會議。", 2),
+        ("長句", LITE, S, "早安，先生。昨晚沒有緊急的事。今天上午要先確認材料，下午兩點有一場會議，結束後我會提醒您回電話。", 2), ("標準", LITE, S, charon.TEXT, 2)]
 TOTAL = sum(x[4] for x in PLAN)
 OUT = Path(__file__).resolve().parent / "速度"
 
