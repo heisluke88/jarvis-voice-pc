@@ -54,8 +54,19 @@ class ScreenGridMapper:
         return [chr(ord("A") + i) for i in range(self.rows)]
 
     def parse_cell(self, cell_label: str) -> tuple[int, int]:
-        """Parse labels like 'A1', 'c4', 'F6' into 0-based (row_idx, col_idx)."""
-        cleaned = cell_label.strip().upper().replace(" ", "")
+        """Parse labels like 'A1', 'c4', 'F6' (or 1-based numeric cell index '1'..'36') into 0-based (row_idx, col_idx)."""
+        cleaned = str(cell_label).strip().upper().replace(" ", "")
+        if cleaned.isdigit():
+            idx = int(cleaned) - 1
+            total = self.rows * self.cols
+            if 0 <= idx < total:
+                return idx // self.cols, idx % self.cols
+            # Support 10x10 percentage-style two-digit cell numbers like '45' -> row 4, col 5 if > total
+            if len(cleaned) == 2:
+                r10 = min(self.rows - 1, int(cleaned[0]) * self.rows // 10)
+                c10 = min(self.cols - 1, int(cleaned[1]) * self.cols // 10)
+                return r10, c10
+            raise ValueError(f"格線編號超出範圍：{cell_label}")
         if len(cleaned) < 2 or not cleaned[0].isalpha() or not cleaned[1:].isdigit():
             raise ValueError(f"無效的格線座標：{cell_label}（格式應為 A1 到 {self.row_labels()[-1]}{self.cols}）")
         row_idx = ord(cleaned[0]) - ord("A")

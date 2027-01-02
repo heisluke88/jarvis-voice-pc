@@ -48,6 +48,7 @@ class JarvisRuntime:
         self.guardrails = GuardrailEngine(
             audit_db_path=config.audit_db_path,
             allowed_paths=config.allowed_paths,
+            protected_quote_ledger_paths=config.protected_quote_ledger_paths,
             confirm_timeout_seconds=config.confirm_timeout_seconds,
         )
         self.router = TaskRouter(
@@ -59,10 +60,8 @@ class JarvisRuntime:
             memory=self.memory,
             dry_run=dry_run,
             guardrails=self.guardrails,
-        )
-        self.guardrails.set_window_inspectors(
-            active_window_provider=self.windows_sys.get_active_window_info,
-            office_saved_checker=self.windows_sys.check_office_window_saved,
+            allowed_paths=config.allowed_paths,
+            protected_quote_ledger_paths=config.protected_quote_ledger_paths,
         )
 
         self.driver = MockDesktopDriver() if (dry_run or sys.platform != "win32") else WindowsDesktopDriver()

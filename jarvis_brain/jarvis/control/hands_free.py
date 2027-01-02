@@ -277,7 +277,8 @@ class HandsFreeInputController:
         if self.guardrails is not None:
             perm = await self.guardrails.authorize(
                 "click_visual_target",
-                {"target_description": target_description, "detected_label": detected_label},
+                {"target_description": target_description, "button": button},
+                internal_context={"detected_label": detected_label, "norm_x": nx, "norm_y": ny},
             )
             if not perm.allowed:
                 return {
@@ -287,6 +288,11 @@ class HandsFreeInputController:
                     "approval_id": perm.pending_approval_id,
                     "reason": perm.reason,
                 }
+            ok_win, err_win = self.guardrails.verify_window_unchanged(
+                perm.bound_window, tool_name="click_visual_target"
+            )
+            if not ok_win:
+                return {"ok": False, "aborted_window_changed": True, "reason": err_win}
 
         action_map = {
             "click": "click",

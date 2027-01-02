@@ -144,7 +144,7 @@ _NON_NICKNAME_WORDS = frozenset(
 )
 
 _ROLE_NAME_RE = re.compile(
-    r"(?P<role>客戶|業主|屋主|聯絡人|窗口|廠商|設計師|會計|包商|工班)\s*[：:為是]?\s*"
+    r"(?P<role>客戶|業主|屋主|聯絡人|窗口|廠商|設計師|會計|包商|工班|收件人|寄件人|匯給|轉給|寄給|傳給|聯絡|通知|給)\s*[：:為是]?\s*"
     rf"(?P<name>[{_SURNAMES}][^{_POST_NAME_STOP_CHARS}\s，。、；;！？!?\d\[\]A-Za-z]{{1,2}})"
 )
 
@@ -207,20 +207,26 @@ class PrivacyVault:
             self._custom_terms.sort(key=len, reverse=True)
 
     def _get_or_mint(self, kind: str, raw_value: str) -> str:
-        val = raw_value.strip()
-        if not val:
+        if not raw_value:
             return raw_value
-        if _TOKEN_RE.fullmatch(val):
+        stripped = raw_value.strip()
+        if not stripped:
             return raw_value
+        if _TOKEN_RE.fullmatch(stripped):
+            return raw_value
+        lead_len = len(raw_value) - len(raw_value.lstrip())
+        trail_len = len(raw_value) - len(raw_value.rstrip())
+        lead = raw_value[:lead_len] if lead_len > 0 else ""
+        trail = raw_value[len(raw_value) - trail_len :] if trail_len > 0 else ""
         with self._lock:
-            existing = self._raw_to_token.get(val)
+            existing = self._raw_to_token.get(stripped)
             if existing:
-                return existing
+                return f"{lead}{existing}{trail}"
             self._counters[kind] = self._counters.get(kind, 0) + 1
             tok = f"[{kind}_{self._counters[kind]}]"
-            self._raw_to_token[val] = tok
-            self._token_to_raw[tok] = val
-            return tok
+            self._raw_to_token[stripped] = tok
+            self._token_to_raw[tok] = stripped
+            return f"{lead}{tok}{trail}"
 
     def redact(self, text: str) -> str:
         """Replace PII in `text` with reversible `[KIND_N]` tokens."""
@@ -229,12 +235,24 @@ class PrivacyVault:
         self._reload_sensitive_file()
         out = text
 
-        # 0. Custom local client/project terms
+        # 0. Custom local client/project terms + previously learned NAME/ADDR/PHONE entities
         with self._lock:
             terms = list(self._custom_terms)
+            known_entities = sorted(
+                (
+                    (k, v)
+                    for k, v in self._raw_to_token.items()
+                    if len(k) >= 2 and not v.startswith("[AMT_")
+                ),
+                key=lambda kv: len(kv[0]),
+                reverse=True,
+            )
         for term in terms:
             if term and term in out:
                 out = out.replace(term, self._get_or_mint("NAME", term))
+        for raw_ent, tok in known_entities:
+            if raw_ent in out:
+                out = out.replace(raw_ent, tok)
 
         # 1. Phones (run before amounts so 0912345678 isn't caught as a bare 9-digit amount)
         out = _PHONE_PATTERNS[0].sub(lambda m: self._get_or_mint("PHONE", m.group(0)), out)

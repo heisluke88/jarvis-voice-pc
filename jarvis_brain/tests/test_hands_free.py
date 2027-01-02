@@ -1,5 +1,6 @@
-"""Tests for hands-free voice keyboard/mouse, A1-F6 screen grid, visual click, and mic-only confirmation."""
+"""Tests for hands-free voice keyboard/mouse, A1-F6 screen grid, visual click, unified fake clock (B3), and non-latching stop (B2)."""
 
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,20 @@ from jarvis.config import JarvisConfig
 from jarvis.control.desktop_driver import MockDesktopDriver
 from jarvis.control.hands_free import HandsFreeInputController
 from jarvis.control.screen_grid import HandsFreeOverlay, ScreenGridMapper
+
+
+class FakeMonotonicClock:
+    """Deterministic monotonic clock shared across GuardrailEngine, Minter, and tests (B3)."""
+
+    def __init__(self, initial: float = 1000.0) -> None:
+        self.now = float(initial)
+
+    def __call__(self) -> float:
+        return self.now
+
+    def advance(self, seconds: float) -> float:
+        self.now += float(seconds)
+        return self.now
 
 
 def test_screen_grid_mapping_and_zoom() -> None:
@@ -73,10 +88,13 @@ async def test_hands_free_typing_shortcuts_scroll_grid_and_visual_click(tmp_path
 
 @pytest.mark.asyncio
 async def test_mic_only_confirmation_and_voice_emergency_stop(tmp_path: Path) -> None:
+    clock = FakeMonotonicClock(initial=10.0)
     guardrails = GuardrailEngine(
         audit_db_path=tmp_path / "audit.db",
         allowed_paths=[tmp_path],
         confirm_timeout_seconds=30.0,
+        playback_wait_timeout_seconds=60.0,
+        clock=clock,
     )
     router = TaskRouter(guardrails=guardrails)
 
@@ -90,7 +108,13 @@ async def test_mic_only_confirmation_and_voice_emergency_stop(tmp_path: Path) ->
     router.register_tool("resume_after_emergency_stop", router.resume_after_emergency_stop)
     router.register_tool("get_current_time", lambda: {"now": "12:00"})
 
-    # 1. Red-line action pauses for mic '確認'
+    async def slow_bg(goal: str, _on_progress=None) -> dict[str, str]:
+        await asyncio.sleep(10)
+        return {"goal": goal}
+
+    router.register_tool("run_desktop_gui_task", slow_bg, run_in_background=True)
+
+    # 1. Red-line action pauses for mic '確認' at t=10.0
     res = await router.execute(
         "send_email",
         {"to": "test@example.com", "subject": "週報", "body": "已完成"},
@@ -99,20 +123,24 @@ async def test_mic_only_confirmation_and_voice_emergency_stop(tmp_path: Path) ->
     approval_id = res["approval_id"]
     assert sent_emails == []
 
-    # 2. Premature '確認' BEFORE warning prompt finishes playing is rejected
-    early_tok = guardrails.minter.mint_from_mic_audio("確認", spoken_at_monotonic=100.0)
+    # 2. Premature '確認' at t=14.0 BEFORE warning prompt finishes playing is rejected
+    clock.advance(4.0)
+    early_tok = guardrails.minter.mint_from_mic_audio("確認")
     assert early_tok is not None
     early_res = await router.execute_confirmed_by_mic(early_tok, approval_id=approval_id)
     assert early_res["status"] == "denied"
     assert sent_emails == []
 
-    # 3. Mark warning prompt finished at t=200.0; echo token & negative phrase are rejected
-    guardrails.mark_prompt_spoken(approval_id, finished_at_monotonic=200.0)
-    assert guardrails.minter.mint_from_mic_audio("確認", is_echo=True, spoken_at_monotonic=202.0) is None
-    assert guardrails.minter.mint_from_mic_audio("不要確認", spoken_at_monotonic=202.0) is None
+    # 3. Mark warning prompt finished at t=18.0; echo token & negative phrase are rejected
+    clock.advance(4.0)
+    assert guardrails.mark_prompt_spoken(approval_id) is True
+    clock.advance(2.0)
+    assert guardrails.minter.mint_from_mic_audio("確認", is_echo=True) is None
+    assert guardrails.minter.mint_from_mic_audio("不要確認") is None
 
-    # 4. Genuine mic '確認' within 30s executes once
-    valid_tok = guardrails.minter.mint_from_mic_audio("確認", spoken_at_monotonic=205.0)
+    # 4. Genuine mic '確認' within 30s (at t=23.0, 5s after playback ended) executes once
+    clock.advance(3.0)
+    valid_tok = guardrails.minter.mint_from_mic_audio("確認")
     assert valid_tok is not None
     right = await router.execute_confirmed_by_mic(valid_tok, approval_id=approval_id)
     assert right["status"] == "ok"
@@ -127,12 +155,13 @@ async def test_mic_only_confirmation_and_voice_emergency_stop(tmp_path: Path) ->
     assert blocked["status"] == "blocked"
     assert blocked["risk_level"] == RiskLevel.BLOCKED.value
 
-    # 7. Voice emergency stop & resume
+    # 7. Voice emergency stop cancels active background task AND lets subsequent new commands run directly (B2)!
+    bg_started = await router.execute("run_desktop_gui_task", {"goal": "檢查報表狀態"})
+    assert bg_started["status"] == "started_in_background"
     stop_res = await router.execute("emergency_stop_all", {})
     assert stop_res["result"]["status"] == "emergency_stopped"
-    assert (await router.execute("get_current_time", {}))["status"] == "halted"
-    resume_res = await router.execute("resume_after_emergency_stop", {})
-    assert resume_res["result"]["status"] == "resumed"
+    assert stop_res["result"]["cancelled_tasks"] == 1
+    # Next new command executes directly without getting stuck in 'halted'!
     assert (await router.execute("get_current_time", {}))["status"] == "ok"
 
 

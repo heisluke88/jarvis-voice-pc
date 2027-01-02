@@ -1,4 +1,13 @@
-"""Asynchronous task router, background job manager, voice emergency stop, and mic-confirm executor."""
+"""Asynchronous task router, background job manager, voice emergency stop, and mic-confirm executor.
+
+Updated for Archi 1.6 Round 2 verification:
+- `A1.1` Pre-execution `hwnd` / window-identity re-verification (`verify_window_unchanged`) right before invoking any tool.
+- `A1.2` Sealed `internal_handler` support on `PendingApproval` so internal batch execution never exposes external args.
+- `A5` Records `recent_successful_tools` per turn/session so response honesty checks can verify tool-backed claims.
+- `A6` Automatically unmasks `[NAME_N]` / `[ADDR_N]` / `[PHONE_N]` / `[AMT_N]` placeholders from `PrivacyVault`
+  right before local guardrail inspection and OS execution.
+- `B2` `emergency_stop_all()` cancels all in-flight tasks immediately WITHOUT locking out subsequent new commands!
+"""
 
 from __future__ import annotations
 
@@ -12,7 +21,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
-from jarvis.brain.guardrails import GuardrailEngine, MicConfirmationToken
+from jarvis.brain.guardrails import GuardrailEngine, MicConfirmationToken, WindowBinding
+from jarvis.brain.privacy import DEFAULT_VAULT, PrivacyVault
 
 
 class TaskStatus(str, Enum):
@@ -65,18 +75,22 @@ class TaskRouter:
         progress_notifier: ProgressNotifier | None = None,
         progress_interval_seconds: int = 0,
         action_observer: ActionObserver | None = None,
+        privacy_vault: PrivacyVault | None = None,
     ) -> None:
         self.guardrails = guardrails
         self.emergency_stop_event = emergency_stop_event or asyncio.Event()
         self._progress_notifier = progress_notifier
         self.progress_interval_seconds = max(0, int(progress_interval_seconds))
         self._action_observer = action_observer
+        self.privacy_vault: PrivacyVault = privacy_vault or DEFAULT_VAULT
         self._tools: dict[str, ToolCallable] = {}
         self._background_tools: set[str] = set()
         self._tasks: OrderedDict[str, BackgroundTask] = OrderedDict()
         self._in_flight_signatures: dict[str, str] = {}
         self._barge_in_recent_completed: dict[str, tuple[float, dict[str, Any]]] = {}
         self._interrupted_window_until: float = 0.0
+        # Track actual successful tool executions for A5 honesty auditing
+        self.successful_tool_history: list[dict[str, Any]] = []
 
     def set_action_observer(self, observer: ActionObserver | None) -> None:
         self._action_observer = observer
@@ -87,6 +101,18 @@ class TaskRouter:
                 self._action_observer(payload)
             except Exception:
                 pass
+
+    def _record_successful_execution(self, tool_name: str, args: dict[str, Any], result: Any) -> None:
+        self.successful_tool_history.append(
+            {
+                "tool": tool_name,
+                "args": dict(args),
+                "result": result,
+                "ts_monotonic": time.monotonic(),
+            }
+        )
+        if len(self.successful_tool_history) > 100:
+            self.successful_tool_history = self.successful_tool_history[-100:]
 
     def notify_speech_interrupted(self, dedup_window_seconds: float = 5.0) -> None:
         """Called on user barge-in: speech stops, in-flight jobs CONTINUE, and recent actions aren't re-run."""
@@ -151,7 +177,7 @@ class TaskRouter:
         return {"status": "cancelled", "task_id": task_id, "message": f"已中止任務 {task_id}"}
 
     def cancel_all(self) -> int:
-        """Immediately cancel all running background tasks (triggered ONLY by '停' / '全部停下來', NOT barge-in)."""
+        """Cancel all currently running tasks ONLY (B2: subsequent new commands are NOT locked out!)."""
         self.emergency_stop_event.set()
         cancelled = 0
         for task in self._tasks.values():
@@ -169,12 +195,12 @@ class TaskRouter:
         return {
             "status": "emergency_stopped",
             "cancelled_tasks": count,
-            "message": f"已停止所有進行中的動作（共中止 {count} 個背景任務）。",
+            "message": f"已停止目前進行中的動作（共中止 {count} 個背景任務），隨時可執行您的下一個新指令。",
         }
 
     def resume_after_emergency_stop(self) -> dict[str, Any]:
         self.reset_emergency_stop()
-        return {"status": "resumed", "message": "已解除停止鎖定，隨時聽候指令。"}
+        return {"status": "resumed", "message": "已就緒，隨時聽候指令。"}
 
     def reset_emergency_stop(self) -> None:
         self.emergency_stop_event.clear()
@@ -192,6 +218,8 @@ class TaskRouter:
         return await self._execute_authorized(
             pending.tool_name,
             pending.args,
+            bound_window=pending.bound_window,
+            internal_handler=pending.internal_handler,
             on_background_complete=on_background_complete,
         )
 
@@ -206,34 +234,26 @@ class TaskRouter:
         *,
         on_background_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
-        """Authorize and execute a registered tool (inline or as a tracked background job)."""
-        args = dict(args or {})
+        """Unmask PII placeholders locally, authorize through GuardrailEngine, and execute."""
+        raw_args = dict(args or {})
+        unmasked_args = self.privacy_vault.unmask_data(raw_args) if self.privacy_vault else raw_args
         self._prune_task_history()
 
         # Hard-block any AI attempt to self-approve pending actions
         if tool_name in {"approve_pending_action", "confirm_pending_action"}:
-            dec = await self.guardrails.authorize(tool_name, args)
+            dec = await self.guardrails.authorize(tool_name, unmasked_args)
             res = {"status": "blocked", "risk_level": dec.risk_level.value, "reason": dec.reason}
-            self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": res})
+            self._emit_action({"phase": "blocked", "tool": tool_name, "args": unmasked_args, "result": res})
             return res
 
-        safe_during_halt = {
-            "cancel_task",
-            "list_background_tasks",
-            "emergency_stop_all",
-            "resume_after_emergency_stop",
-            "deny_pending_action",
-        }
-        if self.emergency_stop_event.is_set() and tool_name not in safe_during_halt:
-            return {
-                "status": "halted",
-                "message": "目前已停止動作；若要執行新指令請直接再說一次或說『恢復執行』。",
-            }
+        # B2: Any new command arriving after `emergency_stop_all` clears the one-shot stop signal and runs directly!
+        if tool_name != "emergency_stop_all" and self.emergency_stop_event.is_set():
+            self.emergency_stop_event.clear()
 
         if tool_name not in self._tools:
             return {"status": "error", "message": f"未知的工具：{tool_name}"}
 
-        sig = self._signature(tool_name, args)
+        sig = self._signature(tool_name, unmasked_args)
         existing_id = self._in_flight_signatures.get(sig)
         if existing_id:
             if existing_id == "inline" or (
@@ -245,7 +265,7 @@ class TaskRouter:
                     "message": f"相同動作（{tool_name}）正在執行中，不重複觸發。",
                 }
 
-        decision = await self.guardrails.authorize(tool_name, args)
+        decision = await self.guardrails.authorize(tool_name, unmasked_args)
         if not decision.allowed:
             if decision.confirmation_method == "awaiting_mic_confirm":
                 res = {
@@ -255,19 +275,20 @@ class TaskRouter:
                     "reason": decision.reason,
                     "expires_in_seconds": self.guardrails.confirm_timeout_seconds,
                 }
-                self._emit_action({"phase": "awaiting_confirmation", "tool": tool_name, "args": args, "result": res})
+                self._emit_action({"phase": "awaiting_confirmation", "tool": tool_name, "args": unmasked_args, "result": res})
                 return res
             res = {
                 "status": "denied" if decision.confirmation_method == "denied" else "blocked",
                 "risk_level": decision.risk_level.value,
                 "reason": decision.reason,
             }
-            self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": res})
+            self._emit_action({"phase": "blocked", "tool": tool_name, "args": unmasked_args, "result": res})
             return res
 
         return await self._execute_authorized(
             tool_name,
-            args,
+            unmasked_args,
+            bound_window=decision.bound_window,
             on_background_complete=on_background_complete,
         )
 
@@ -276,8 +297,32 @@ class TaskRouter:
         tool_name: str,
         args: dict[str, Any],
         *,
+        bound_window: WindowBinding | None = None,
+        internal_handler: Callable[[], Any] | None = None,
         on_background_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
+        # A1.1: Re-verify bound window (`hwnd`, title, process) right before execution!
+        ok_win, err_win = self.guardrails.verify_window_unchanged(bound_window, tool_name=tool_name)
+        if not ok_win:
+            out = {"status": "aborted_window_changed", "message": err_win}
+            self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": out})
+            return out
+
+        if internal_handler is not None:
+            self._emit_action({"phase": "starting", "tool": tool_name, "args": args})
+            try:
+                res = internal_handler()
+                if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
+                    res = await res
+                out = {"status": "ok", "result": res}
+                self._record_successful_execution(tool_name, args, res)
+                self._emit_action({"phase": "completed", "tool": tool_name, "args": args, "result": out})
+                return out
+            except Exception as exc:
+                out = {"status": "error", "message": str(exc)}
+                self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "result": out})
+                return out
+
         handler = self._tools[tool_name]
         sig = self._signature(tool_name, args)
 
@@ -290,7 +335,21 @@ class TaskRouter:
             res = handler(**args)
             if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
                 res = await res
+            # Check if the tool itself returned awaiting_mic_confirmation (e.g., close_all_windows batching unsaved)
+            if isinstance(res, dict) and res.get("awaiting_mic_confirmation"):
+                apr_res = {
+                    "status": "awaiting_mic_confirmation",
+                    "approval_id": res.get("approval_id"),
+                    "reason": res.get("message", ""),
+                    "result": res,
+                    "expires_in_seconds": self.guardrails.confirm_timeout_seconds,
+                }
+                self._emit_action({"phase": "awaiting_confirmation", "tool": tool_name, "args": args, "result": apr_res})
+                return apr_res
+
             out = {"status": "ok", "result": res}
+            if not (isinstance(res, dict) and res.get("ok") is False):
+                self._record_successful_execution(tool_name, args, res)
             self._barge_in_recent_completed[sig] = (time.monotonic(), out)
             self._emit_action({"phase": "completed", "tool": tool_name, "args": args, "result": out})
             return out
@@ -331,6 +390,7 @@ class TaskRouter:
                 bg.result = res
                 bg.status = TaskStatus.COMPLETED
                 bg.progress_note = "已完成"
+                self._record_successful_execution(tool_name, args, res)
                 self._barge_in_recent_completed[sig] = (time.monotonic(), {"status": "ok", "result": res})
                 self._emit_action({"phase": "completed", "tool": tool_name, "args": args, "task_id": task_id, "result": res})
             except asyncio.CancelledError:

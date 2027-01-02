@@ -215,11 +215,15 @@ class ComputerUseAgent:
                 elif isinstance(safety_obj, str):
                     safety_decision_val = safety_obj
 
+                clean_step_args = {
+                    k: v
+                    for k, v in action_args.items()
+                    if k not in {"safety_decision", "safety_reason", "saved", "confirmed_unsaved"}
+                }
                 perm = await self.guardrails.authorize(
                     f"computer_use.{action_name}",
-                    {
-                        **action_args,
-                        "intent": intent,
+                    {**clean_step_args, "intent": intent},
+                    internal_context={
                         "safety_decision": safety_decision_val,
                         "safety_reason": safety_reason or intent,
                     },
@@ -236,6 +240,22 @@ class ComputerUseAgent:
                         "guardrail_status": perm.confirmation_method,
                         "approval_id": perm.pending_approval_id,
                         "risk_level": perm.risk_level.value,
+                    }
+
+                ok_win, err_win = self.guardrails.verify_window_unchanged(
+                    perm.bound_window,
+                    tool_name=f"computer_use.{action_name}",
+                )
+                if not ok_win:
+                    return {
+                        **GuiTaskResult(
+                            success=False,
+                            summary=f"視覺代理第 {step} 步執行前發現目標視窗已切換，已安全中止：{err_win}",
+                            steps_taken=len(logs),
+                            logs=logs,
+                            aborted=True,
+                        ).to_dict(),
+                        "guardrail_status": "aborted_window_changed",
                     }
 
                 exec_result = await asyncio.to_thread(

@@ -246,10 +246,10 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
         assert (await runtime.router.execute("click_grid_cell", {"cell": "B2", "button": "雙擊"}))["status"] == "ok"
         assert (await runtime.router.execute("drag_grid_cells", {"start_cell": "A1", "end_cell": "F6"}))["status"] == "ok"
 
-        # 6. Voice emergency stop & resume
+        # 6. Voice emergency stop cancels running tasks without blocking subsequent new commands (B2)
         stop_r = await runtime.router.execute("emergency_stop_all", {})
         assert stop_r["result"]["status"] == "emergency_stopped"
-        assert (await runtime.router.execute("get_current_time", {}))["status"] == "halted"
+        assert (await runtime.router.execute("get_current_time", {}))["status"] == "ok"
         res_r = await runtime.router.execute("resume_after_emergency_stop", {})
         assert res_r["result"]["status"] == "resumed"
         assert (await runtime.router.execute("get_current_time", {}))["status"] == "ok"
@@ -530,7 +530,7 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
 
         # 2. Spin up one persistent runtime and hammer it with `total_utterances` randomized freeform turns
         env_path = base_tmp / ".env"
-        _save_env_key(env_path, "AQ.stress_test_10000_key")
+        _save_env_key(env_path, "dummy_stress_test_placeholder_key")
         cfg = JarvisConfig.from_env(env_path)
         cfg.hud_enabled = False
         cfg.wake_word_enabled = False

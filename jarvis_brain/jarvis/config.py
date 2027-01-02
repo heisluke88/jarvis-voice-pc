@@ -120,6 +120,8 @@ class JarvisConfig:
     # Storage & runtime settings
     data_dir: Path = field(default_factory=lambda: Path("./data"))
     allowed_paths: list[Path] = field(default_factory=lambda: [Path.home()])
+    # Local protected folders/files for quote templates & accounting ledgers (A1.5, never committed to GitHub)
+    protected_quote_ledger_paths: list[Path] = field(default_factory=list)
     max_gui_steps: int = 20
     gui_step_delay_seconds: float = 0.6
     default_progress_interval_seconds: int = 0
@@ -196,6 +198,21 @@ class JarvisConfig:
         raw_voice = os.getenv("JARVIS_VOICE_NAME", DEFAULT_VOICE)
         canonical_voice, fell_back = normalize_voice_name(raw_voice)
 
+        raw_prot = os.getenv("JARVIS_PROTECTED_QUOTE_LEDGER_PATHS", "").strip()
+        prot_paths: list[Path] = []
+        if raw_prot:
+            sep = ";" if ";" in raw_prot else os.pathsep
+            prot_paths.extend(Path(p.strip()).expanduser().resolve() for p in raw_prot.split(sep) if p.strip())
+        prot_file = data_dir / "protected_paths.txt"
+        if prot_file.exists():
+            try:
+                for line in prot_file.read_text(encoding="utf-8").splitlines():
+                    cleaned = line.strip()
+                    if cleaned and not cleaned.startswith("#"):
+                        prot_paths.append(Path(cleaned).expanduser().resolve())
+            except OSError:
+                pass
+
         cfg = cls(
             gemini_api_key=os.getenv("GEMINI_API_KEY", ""),
             live_model=os.getenv("JARVIS_LIVE_MODEL", "gemini-live-1").strip() or "gemini-live-1",
@@ -235,6 +252,7 @@ class JarvisConfig:
             monthly_budget_usd=float(os.getenv("JARVIS_MONTHLY_BUDGET_USD", "35.0")),
             data_dir=data_dir,
             allowed_paths=_parse_paths(os.getenv("JARVIS_ALLOWED_PATHS")),
+            protected_quote_ledger_paths=prot_paths,
             max_gui_steps=int(os.getenv("JARVIS_MAX_GUI_STEPS", "20")),
             home_assistant_url=os.getenv("HOME_ASSISTANT_URL", "").rstrip("/"),
             home_assistant_token=os.getenv("HOME_ASSISTANT_TOKEN", ""),
