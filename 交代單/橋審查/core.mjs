@@ -43,3 +43,21 @@ export const held=(safe,j)=>json(safe,'扣住/'+j.id+'.json',null);
 export function approve(safe,j,code,kinds){const h=held(safe,j);if(state(j.dir)!=='等老闆同意'||!h)throw Error('這張單現在不是在等同意');if(code!==YES){if([...(kinds||[])].sort().join()!==[...h.kinds].sort().join())throw Error('說的種類跟這張單不一樣，這張是：'+h.kinds.join('、'));human(safe,code)}save(safe,'同意/'+j.id+'.json',{kinds:h.kinds,m:sign(safe,j),at:Date.now()});return h}
 export function ticket(safe,j){const t=json(safe,'同意/'+j.id+'.json',null);try{return t&&t.m===sign(safe,j)&&Date.now()-t.at<864e5?t.kinds:null}catch{return null}}
 export const burn=(safe,j)=>{try{fs.renameSync(path.join(safe,'同意',j.id+'.json'),path.join(safe,'同意',j.id+'_用過_'+Date.now()+'.json'))}catch{}};
+
+// 不管有沒有同意，AI 的指令永遠只在隔離區跑。同意花錢／傳送，只多開那幾個網域
+export const lockOf=(ok,hosts=[])=>ok?{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{allow:hosts.map(h=>`read_url(${h})`),deny:['unsandboxed(*)','execute_url(*)','mcp(*)']}}:{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{deny:['unsandboxed(*)','read_url(*)','execute_url(*)','mcp(*)']}};
+// 自檢結果只認同一支反重力、同一版鎖
+export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
+export const checked=(safe,exe)=>{const r=json(safe,'自檢.json',null);return !!r&&r.ok===true&&r.stamp===stamp(exe)};
+// 電腦上跳一張視窗給老闆按。由系統畫、橋自己收，AI 在隔離區碰不到；預設停在「不同意」
+export const PS=`param($f)
+Add-Type -AssemblyName System.Windows.Forms,System.Drawing
+$t=[IO.File]::ReadAllText($f,[Text.Encoding]::UTF8)
+$w=New-Object Windows.Forms.Form;$w.Text='橙藝的橋：要你同意';$w.Size='760,520';$w.StartPosition='CenterScreen';$w.TopMost=$true;$w.Font='Microsoft JhengHei UI,13'
+$x=New-Object Windows.Forms.TextBox;$x.Multiline=$true;$x.ReadOnly=$true;$x.ScrollBars='Vertical';$x.SetBounds(16,16,712,390);$x.Text=$t;$x.TabStop=$false
+$n=New-Object Windows.Forms.Button;$n.Text='不同意';$n.SetBounds(440,420,130,46);$n.DialogResult='No'
+$y=New-Object Windows.Forms.Button;$y.Text='同意這一次';$y.SetBounds(590,420,140,46);$y.DialogResult='Yes'
+$w.Controls.AddRange(@($n,$y,$x));$w.ActiveControl=$n
+Add-Type -Namespace B -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int n);'
+$w.Add_Shown({[void][B.U]::ShowWindow($w.Handle,5);$w.TopMost=$true;$w.BringToFront()})
+$r=$w.ShowDialog();if($r -eq 'Yes'){exit 11}elseif($r -eq 'No'){exit 12}else{exit 13}`;

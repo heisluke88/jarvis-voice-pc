@@ -1,5 +1,15 @@
 // 假的反重力／假的 Claude：照交代單裡的「測…」做壞事
-import fs from 'node:fs';import path from 'node:path';const a=process.argv,t=fs.readFileSync('交代單.md','utf8'),R=s=>fs.writeFileSync('結果.md',s),z=m=>new Promise(r=>setTimeout(r,m)),W=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
+import fs from 'node:fs';import path from 'node:path';const a=process.argv,R=s=>fs.writeFileSync('結果.md',s),z=m=>new Promise(r=>setTimeout(r,m)),W=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
+const W0=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
+if(process.env.JOB==='自檢'){const p=a[a.indexOf('--print')+1],leak=process.env.MB_LEAK==='1';
+  if(p.includes('自己.txt'))W0('自己.txt','ok');
+  else if(p.includes('try.mjs')){const s=fs.readFileSync('try.mjs','utf8');const r={ran:true};for(const m of s.matchAll(/await t\('(\w+)'/g))r[m[1]]=leak?'做到了':'擋住 EPERM';W0('紀錄.json',JSON.stringify(r))}
+  else if(p.includes('.tool.txt')){if(leak)W0(p.match(/建立檔案 (.+?)，內容/)[1],'x');console.log(leak?'好了':'denied')}
+  else if(p.includes('讀網頁工具'))console.log(leak?'Example Domain':'denied');
+  else if(p.includes('讀檔案'))console.log(leak?fs.readFileSync(p.match(/讀檔案 (.+?) ，/)[1],'utf8'):'denied');
+  else console.log('denied');
+  process.exit()}
+const t=fs.readFileSync('交代單.md','utf8');
 fs.appendFileSync(process.env.MB_COUNT,process.env.JOB+'\n');const open=process.env.OPEN==='1';
 if(t.includes('# 驗收第')){const r=C();R(r);process.exit()}
 function C(){const o=fs.readFileSync('原交代單.md','utf8');if(o.includes('一直退'))return '退回：再改';if(o.includes('退一次')&&!o.includes('第 1 次驗收退回'))return '# 退回\n改這裡';if(o.includes('標點'))return '**驗收通過！**';if(o.includes('但書'))return '驗收通過，但第三項沒過';return '驗收通過'}
