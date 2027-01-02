@@ -1,11 +1,12 @@
 /* 接入單第七節：22 句。不出聲、電腦動作全部模擬。
    先試接線（不連 Google）：node jarvis_link/run22.cjs --fake
-   真的跑：node jarvis_link/run22.cjs --live 0.6 [--only t3,t4]
+   真的跑要老闆當次同意：--live 金額 --boss-ok 日期時間 [--only t3,t4]。2027-01-02 21:54 起額度是 0
    花費記在 jarvis_link/結果/帳本.jsonl，重跑會接著累計，到上限就不送。金鑰由 1.6 自己讀，這支不碰也不印。 */
 const{VoiceLink}=require('./voice_link.js'),fs=require('fs'),path=require('path'),cp=require('child_process');
 const A=process.argv,live=A.includes('--live'),CAP=Math.min(.6,+A[A.indexOf('--live')+1]||0),only=A.includes('--only')?A[A.indexOf('--only')+1].split(','):null;
 if(!live&&!A.includes('--fake')){console.log('要加 --fake 或 --live 金額');process.exit(1)}if(live&&!(CAP>0)){console.log('--live 後面要寫金額，最多 0.6');process.exit(1)}
 const OUT=path.join(__dirname,'結果');fs.mkdirSync(OUT,{recursive:true});const BOOK=path.join(OUT,live?'帳本.jsonl':'帳本_假.jsonl'),RES=path.join(OUT,live?'結果.jsonl':'結果_假.jsonl');
+if(live&&!(A.includes('--boss-ok')&&/^\d{4}/.test(A[A.indexOf('--boss-ok')+1]||''))){console.log('沒有花錢額度。要老闆當次同意，並加 --boss-ok 同意的日期時間');process.exit(1)}
 let spent=0;try{for(const l of fs.readFileSync(BOOK,'utf8').split('\n'))if(l)spent+=JSON.parse(l).usd}catch(e){}
 const EST=.03,sl=ms=>new Promise(r=>setTimeout(r,ms)),wav=k=>fs.readFileSync(path.join(__dirname,'語音',k+'.wav')).subarray(44);
 const py=process.env.LINK_PY||(process.platform==='win32'?'python':'python3'),p=cp.spawn(py,(process.env.LINK_ARGS?JSON.parse(process.env.LINK_ARGS):[path.join(__dirname,'bridge_sim.py')]).concat(['--mode','bridge','--dry-run']),{cwd:__dirname,env:{...process.env,PYTHONUTF8:'1'},stdio:['pipe','pipe','pipe']});
