@@ -112,9 +112,11 @@ _AMOUNT_PATTERNS: list[re.Pattern[str]] = [
         r"(?P<prefix>(?:這間|那間|這個案子|全室|整間|總共|一共)?\s*(?:做|收|算|報|開|花|付|匯|轉)了?\s*)"
         r"(?P<val>\d[\d,]{3,}(?:\.\d+)?\s*(?:元|塊|圓|萬)?)"
     ),
-    # Number + explicit money unit
+    # Number + explicit money unit（後面接中文也算，例如「3000元的」「128萬元整」）
     re.compile(
-        r"(?<![A-Za-z0-9])[\d,]+(?:\.\d+)?\s*(?:萬元|萬塊|億元|千塊|千元|元整|塊錢|元|塊)(?![\u4e00-\u9fff])"
+        r"(?<![A-Za-z0-9])[\d,]+(?:\.\d+)?\s*(?:[億萬千百]\s*)?"
+        r"(?:元整|元(?![素件旦宇氣老])|塊錢|塊(?![板磚木地玻磁石布肉夾]))"
+        r"|(?<![A-Za-z0-9])[\d,]+(?:\.\d+)?\s*[萬億](?:[\d一二三四五六七八九]+千?)?(?!\s*[人次字公倍張則筆步里畫點個名戶隻])"
     ),
     # Chinese numeral + 萬/億
     re.compile(
@@ -126,10 +128,22 @@ _AMOUNT_PATTERNS: list[re.Pattern[str]] = [
     ),
 ]
 
+# 證件、信箱、帳號（不管前後接什麼都遮）
+_ID_PATTERNS: list[tuple[str, re.Pattern[str]]] = [
+    ("MAIL", re.compile(r"[A-Za-z0-9._%+\-]+@[A-Za-z0-9\-]+(?:\.[A-Za-z0-9\-]+)+")),
+    ("ID", re.compile(r"(?<![A-Za-z0-9])[A-Za-z][1289]\d{8}(?!\d)")),
+    ("ID", re.compile(r"(?<=統編)[\s：:是為]*\d{8}(?!\d)|(?<=統一編號)[\s：:是為]*\d{8}(?!\d)")),
+    ("ID", re.compile(r"(?<![\d\[_])\d{3,4}[- ]\d{2,6}[- ]\d{4,8}(?:[- ]\d{1,6})?(?![\d\]])")),
+    ("ID", re.compile(r"(?<![\d\[_.])\d{11,16}(?![\d\].])")),
+]
+
 # Common Chinese surnames
 _SURNAMES = (
     "陳林黃張李王吳劉蔡楊許鄭謝郭洪曾邱廖賴周徐蘇葉莊呂江何蕭羅高簡朱鍾施游詹沈彭胡余盧潘顏梁趙柯翁魏房孫戴范方宋鄧杜傅侯曹薛丁卓馬阮董唐"
 )
+
+# 較少見的姓，只在後面有稱呼時才認，免得誤遮一般用字
+_TITLED_SURNAMES = _SURNAMES + "石龍白溫馮尤童姜柳連康莫鄒湯殷涂凃巫古歐藍駱符甘丘秦史雷黎賀向伍田饒"
 
 # Stop-characters that indicate end of a given name when following "客戶王大明..."
 _POST_NAME_STOP_CHARS = "電話手機地址住址說講要的在是與和跟及或來去給找問看買做報價單案場那這有沒已把被讓請"
@@ -155,14 +169,31 @@ _FULLNAME_TITLE_RE = re.compile(
 
 # Note: NO trailing (?![\u4e00-\u9fff]) so "林先生那間" matches "林先生" cleanly!
 _SURNAME_TITLE_RE = re.compile(
-    rf"(?P<name>[{_SURNAMES}](?:先生|小姐|女士|總監|經理|董座|董事長|執行長|主任|師傅|建築師|總裁|總))"
+    rf"(?P<name>[{_TITLED_SURNAMES}](?:先生|小姐|女士|太太|媽媽|爸爸|大哥|大姐|老師|醫師|律師|代書|設計師|老闆|總監|經理|董座|董事長|執行長|主任|師傅|建築師|總裁|"
+    r"董(?!事)|總(?![是共計之會要算])|公館|宅(?![配急男女經])))"
 )
 
 _NICKNAME_RE = re.compile(
     rf"(?P<name>(?:小|老|阿)[{_SURNAMES}])"
 )
 
-_TOKEN_RE = re.compile(r"\[(?:NAME|PHONE|ADDR|AMT)_\d+\]")
+# 「客戶姓名：張雅婷」
+_LABELLED_NAME_RE = re.compile(
+    r"(?P<role>(?:客戶|業主|屋主|聯絡人|收件人)?(?:姓名|名字|大名)\s*[：:為是叫]\s*)(?P<name>[\u4e00-\u9fff]{2,4})"
+)
+
+# 檔名、視窗標題裡獨立一段的名字，例如「案場_張雅婷_報價.xlsx」
+_FILELIKE_RE = re.compile(r"(?:報價|案場|合約|請款|估價|追加|對帳|\.(?:xlsx?|xlsm|docx?|pdf|dwg|csv|jpe?g|png))", re.IGNORECASE)
+_SEGMENT_NAME_RE = re.compile(
+    rf"(?:(?<=[_\-\s（(\\/])|^)(?P<name>[{_SURNAMES}][\u4e00-\u9fff]{{1,2}})(?=[_\-\s）).\\/]|$)"
+)
+_NON_NAME_SEGMENTS = frozenset(
+    {"高雄", "金山", "方案", "程式", "黃色", "葉片", "謝謝", "高級", "范本", "簡報", "簡易", "簡約", "施工", "施工圖",
+     "江子翠", "周邊", "方向", "房間", "馬桶", "馬達", "宋體", "沈澱", "鍾表", "董事會", "余額", "許可證", "張數",
+     "高度", "高櫃", "高低櫃", "洪水", "曹操", "蔡司", "梁柱", "盧森堡", "卓面", "阮囊", "簡介", "方格", "連絡"}
+)
+
+_TOKEN_RE = re.compile(r"\[(?:NAME|PHONE|ADDR|AMT|ID|MAIL)_\d+\]")
 
 
 class PrivacyVault:
@@ -181,7 +212,7 @@ class PrivacyVault:
         self._lock = threading.RLock()
         self._raw_to_token: dict[str, str] = {}
         self._token_to_raw: dict[str, str] = {}
-        self._counters: dict[str, int] = {"NAME": 0, "PHONE": 0, "ADDR": 0, "AMT": 0}
+        self._counters: dict[str, int] = {"NAME": 0, "PHONE": 0, "ADDR": 0, "AMT": 0, "ID": 0, "MAIL": 0}
         self._custom_terms: list[str] = []
         self._sensitive_file: Path | None = Path(sensitive_file) if sensitive_file else None
         if custom_terms:
@@ -254,6 +285,11 @@ class PrivacyVault:
             if raw_ent in out:
                 out = out.replace(raw_ent, tok)
 
+        # 0b. 證件、信箱、帳號（電話格式的先讓給電話）
+        out = _ID_PATTERNS[0][1].sub(lambda m: self._get_or_mint("MAIL", m.group(0)), out)
+        for kind, pat in _ID_PATTERNS[1:3]:
+            out = pat.sub(lambda m, _k=kind: self._get_or_mint(_k, m.group(0)), out)
+
         # 1. Phones (run before amounts so 0912345678 isn't caught as a bare 9-digit amount)
         out = _PHONE_PATTERNS[0].sub(lambda m: self._get_or_mint("PHONE", m.group(0)), out)
         out = _PHONE_PATTERNS[1].sub(lambda m: self._get_or_mint("PHONE", m.group(0)), out)
@@ -261,6 +297,9 @@ class PrivacyVault:
             lambda m: f"{m.group('prefix')}{self._get_or_mint('PHONE', m.group('val'))}",
             out,
         )
+
+        for kind, pat in _ID_PATTERNS[3:]:
+            out = pat.sub(lambda m, _k=kind: self._get_or_mint(_k, m.group(0)), out)
 
         # 2. Addresses (city+road, district+road, road+section, road+number)
         for idx, pat in enumerate(_ADDRESS_PATTERNS):
@@ -297,6 +336,9 @@ class PrivacyVault:
         out = _AMOUNT_PATTERNS[5].sub(lambda m: self._get_or_mint("AMT", m.group(0)), out)
 
         # 4. Client & person names (Role+Name, FullName+Title, Surname+Title anywhere, Nickname 小王/老張)
+        out = _LABELLED_NAME_RE.sub(
+            lambda m: f"{m.group('role')}{self._get_or_mint('NAME', m.group('name'))}", out
+        )
         out = _ROLE_NAME_RE.sub(
             lambda m: f"{m.group('role')}{self._get_or_mint('NAME', m.group('name'))}",
             out,
@@ -315,6 +357,13 @@ class PrivacyVault:
             return self._get_or_mint("NAME", cand)
 
         out = _NICKNAME_RE.sub(_nick_repl, out)
+        if _FILELIKE_RE.search(out):
+            out = _SEGMENT_NAME_RE.sub(
+                lambda m: m.group("name")
+                if m.group("name") in _NON_NAME_SEGMENTS
+                else self._get_or_mint("NAME", m.group("name")),
+                out,
+            )
         return out
 
     def unmask(self, text: str) -> str:

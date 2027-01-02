@@ -21,9 +21,35 @@ from jarvis.main import JarvisRuntime
 
 
 def _app_home_dir() -> Path:
-    home = Path.home() / ".archie_voice_pc"
+    """1.6 自己的資料夾。1.5 用的是 `.archie_voice_pc`，兩版分開才退得回去。"""
+    home = Path.home() / ".archie_voice_pc_1.6"
     home.mkdir(parents=True, exist_ok=True)
     return home
+
+
+def _borrow_key_from_15() -> bool:
+    """1.6 還沒有設定檔時，只讀 1.5 的金鑰放在這次執行的記憶體裡；不複製、不改 1.5 的任何檔案。"""
+    old_env = Path.home() / ".archie_voice_pc" / ".env"
+    if os.getenv("GEMINI_API_KEY") or not old_env.is_file():
+        return bool(os.getenv("GEMINI_API_KEY"))
+    from dotenv import dotenv_values
+
+    key = (dotenv_values(old_env).get("GEMINI_API_KEY") or "").strip()
+    if key:
+        os.environ["GEMINI_API_KEY"] = key
+    return bool(key)
+
+
+def _check_install() -> None:
+    """安裝檢查：不連 Google、不出聲、不開麥克風，只看打包進去的東西載不載得起來。"""
+    import sounddevice  # noqa: F401
+    from google import genai  # noqa: F401
+
+    from jarvis.voice.wake_word import _BUILTIN_WAKE_KEYWORDS, _SherpaSpotterEngine
+
+    engine = _SherpaSpotterEngine(_BUILTIN_WAKE_KEYWORDS["賈維斯"])
+    engine.accept_pcm16(b"\x00\x00" * 16000)
+    print("[CHECK-INSTALL] OK", flush=True)
 
 
 def _save_env_key(env_path: Path, api_key: str) -> None:
@@ -151,7 +177,7 @@ def _prompt_api_key_console(env_path: Path) -> bool:
     if not key or len(key) < 10:
         return False
     _save_env_key(env_path, key)
-    print(f"[完成] 已儲存金鑰（尾碼 ...{key[-4:]}）", flush=True)
+    print("[完成] 已儲存金鑰", flush=True)
     return True
 
 
@@ -194,6 +220,10 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
 
         # 2. Full runtime initialization (all tools wired)
         runtime = JarvisRuntime(cfg, dry_run=True)
+        # 固定假視窗：不看這台電腦真的開著什麼，雲端和 Windows 結果才會一樣
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "YouTube - Google Chrome", "process_name": "chrome.exe", "hwnd": 1}
+        )
         assert len(runtime.router._tools) >= 35
 
         # 3. Long-term memory (Chinese + English) & habits
@@ -245,6 +275,16 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
         assert (await runtime.router.execute("show_screen_grid", {"zoom_cell": "C4"}))["status"] == "ok"
         assert (await runtime.router.execute("click_grid_cell", {"cell": "B2", "button": "雙擊"}))["status"] == "ok"
         assert (await runtime.router.execute("drag_grid_cells", {"start_cell": "A1", "end_cell": "F6"}))["status"] == "ok"
+
+        # 5b. 換成 LINE 視窗，按 Enter 一定要先問
+        yt_provider = runtime.guardrails._explicit_active_window_provider
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "LINE", "process_name": "LINE.exe", "hwnd": 2}
+        )
+        line_enter = await runtime.router.execute("press_key_action", {"key": "enter"})
+        assert line_enter["status"] == "awaiting_mic_confirmation"
+        runtime.guardrails.deny_pending_approval(line_enter["approval_id"])
+        runtime.guardrails.set_window_inspectors(active_window_provider=yt_provider)
 
         # 6. Voice emergency stop cancels running tasks without blocking subsequent new commands (B2)
         stop_r = await runtime.router.execute("emergency_stop_all", {})
@@ -539,6 +579,10 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
         cfg.allowed_paths = [base_tmp]
 
         runtime = JarvisRuntime(cfg, dry_run=True)
+        # 固定假視窗：不看這台電腦真的開著什麼，雲端和 Windows 結果才會一樣
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "YouTube - Google Chrome", "process_name": "chrome.exe", "hwnd": 1}
+        )
         audio_stub = NullAudioIO()
         real_audio_buf = AudioIO()
         live = JarvisLiveSession(
@@ -601,7 +645,7 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
                     blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
                     assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
                     await runtime.router.execute("emergency_stop_all", {})
-                    assert (await runtime.router.execute("get_current_time", {}))["status"] == "halted"
+                    assert (await runtime.router.execute("get_current_time", {}))["status"] == "ok"
                     await runtime.router.execute("resume_after_emergency_stop", {})
 
                 passed += 1
@@ -652,7 +696,17 @@ def _run_stress_test(total_runs: int = 10000, min_pass_rate: float = 0.99) -> No
 
 
 def main() -> None:
+    os.environ["ARCHIE16_DATA_DIR"] = str(_app_home_dir() / "data")
+    if "--mode" in sys.argv:
+        # 給賈維斯接的模式（--mode bridge）：標準輸出只能有 JSON
+        from jarvis.main import cli_entry
+
+        cli_entry()
+        return
     _configure_utf8_console()
+    if "--check-install" in sys.argv:
+        _check_install()
+        return
     if "--self-test" in sys.argv:
         _run_stress_test(total_runs=100, min_pass_rate=0.99)
         return
@@ -672,7 +726,7 @@ def main() -> None:
     print("[版本] ArchieFullControl v1.6 (賈維斯管家個性 + Charon 聲音 + 回音消除 + 自動重連)", flush=True)
     env_path = app_dir / ".env"
 
-    if not env_path.exists() and not os.getenv("GEMINI_API_KEY"):
+    if not env_path.exists() and not _borrow_key_from_15():
         if not _prompt_api_key_console(env_path):
             input("未設定 API Key，按 Enter 關閉視窗...")
             sys.exit(0)
@@ -684,8 +738,7 @@ def main() -> None:
                 break
             continue
 
-        tail = config.gemini_api_key[-4:] if len(config.gemini_api_key) >= 4 else "????"
-        print(f"[金鑰] 已載入 API Key（尾碼 ...{tail}）", flush=True)
+        print("[金鑰] 已載入 API Key", flush=True)
 
         # Archi 1.6 defaults: fixed Jarvis persona, Charon voice (auto-fallback), 60s '賈維斯' wake word.
         # hud_enabled=False prevents Windows Tcl/Tk background-thread C-level crashes.

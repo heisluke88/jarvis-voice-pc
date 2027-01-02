@@ -41,10 +41,12 @@ Structural guarantees:
 
 from __future__ import annotations
 
+import contextvars
 import json
 import re
 import secrets
 import sqlite3
+import sys
 import time
 import uuid
 from dataclasses import dataclass, field
@@ -215,7 +217,7 @@ _MESSAGING_PROC_SET = frozenset(
         "line.exe", "line", "telegram.exe", "wechat.exe", "weixin.exe", "slack.exe",
         "teams.exe", "ms-teams.exe", "discord.exe", "skype.exe", "whatsapp.exe",
         "signal.exe", "outlook.exe", "olk.exe", "thunderbird.exe", "hxoutlook.exe",
-        "hxmail.exe", "winmail.exe", "foxmail.exe", "messenger.exe",
+        "hxmail.exe", "winmail.exe", "foxmail.exe", "messenger.exe", "viber.exe", "zoom.exe", "kakaotalk.exe",
     }
 )
 
@@ -223,13 +225,15 @@ _MESSAGING_TITLE_RE = re.compile(
     r"(?:\bline\b|gmail|outlook|yahoo\s*mail|奇摩電子信箱|protonmail|webmail|thunderbird|"
     r"撰寫郵件|新郵件|寄信|收件匣|電子郵件|信箱|compose\s+mail|"
     r"whatsapp|telegram|wechat|微信|slack|microsoft\s+teams|\bteams\b|discord|messenger|"
-    r"聊聊|蝦皮聊聊|聊天室|私訊|direct\s+message)",
+    r"聊聊|蝦皮聊聊|聊天室|私訊|direct\s+message|"
+    r"facebook|臉書|instagram|\bthreads\b|twitter|/\s*x\b|google\s*chat|\bzoom\b|google\s*meet|\bviber\b|\bkakaotalk\b|dcard|"
+    r"linkedin|留言板|撰寫貼文|建立貼文)",
     re.IGNORECASE,
 )
 
 _PAYMENT_TITLE_RE = re.compile(
     r"(?:結帳|付款|支付|刷卡|轉帳|匯款|網路銀行|網銀|訂單確認|確認訂單|立即購買|送出訂單|"
-    r"繳費|儲值|扣款|收銀台|購物車結帳|"
+    r"繳費|儲值|扣款|收銀台|購物車|訂單|銀行|金控|證券|信用卡|mybank|"
     r"\b(?:checkout|payment|pay\s+now|place\s+order|billing|wire\s+transfer|ecpay|paypal|stripe)\b|"
     r"綠界|藍新金流|line\s*pay|街口支付|apple\s*pay|google\s*pay)",
     re.IGNORECASE,
@@ -325,6 +329,38 @@ _KNOWN_SAFE_DESKTOP_EXES = frozenset(
         "spotify.exe", "vlc.exe", "code.exe", "mspaint.exe",
     }
 )
+
+
+# 網頁按 Enter 只有「確定只是查資料」的頁面直接放行，其他網頁先問（預設先問）
+_SAFE_SUBMIT_PAGE_RE = re.compile(
+    r"(?:google\s*(?:搜尋|search|地圖|maps|翻譯|translate)|^google\s*(?:-|$)|youtube|\bbing\b|yahoo\s*奇摩|duckduckgo|"
+    r"維基百科|wikipedia|新分頁|new\s+tab|天氣|weather|小算盤|計算機|calculator|spotify|\bvlc\b|potplayer|播放器)",
+    re.IGNORECASE,
+)
+
+# 有內建終端機的編輯器：打字加 Enter 可能就是執行指令
+_IDE_WITH_TERMINAL_PROCS = frozenset(
+    {"code.exe", "cursor.exe", "windsurf.exe", "devenv.exe", "pycharm64.exe", "pycharm.exe", "idea64.exe", "webstorm64.exe"}
+)
+
+# 系統工具可以直接關，但裡面的操作（結束程式、重設電腦、移除程式）要先問
+_SYSTEM_TOOL_PROCS = frozenset({"taskmgr.exe", "systemsettings.exe", "control.exe"})
+_SYSTEM_TOOL_TITLE_RE = re.compile(r"(?:工作管理員|task\s+manager|windows\s*設定|^(?:設定|settings|控制台)$)", re.IGNORECASE)
+
+# 不會改到東西的按鍵：檔案總管、系統工具、受保護的文件只放行這些，其他一律走檢查
+_READ_ONLY_BASE_KEYS = frozenset(
+    {"up", "down", "left", "right", "home", "end", "pageup", "pagedown", "tab", "escape", "esc",
+     "f1", "f3", "f5", "f11", "arrowup", "arrowdown", "arrowleft", "arrowright", "printscreen"}
+)
+_READ_ONLY_COMBOS = frozenset(
+    {("ctrl", "a"), ("ctrl", "c"), ("ctrl", "f"), ("ctrl", "l"), ("ctrl", "n"), ("ctrl", "t"), ("ctrl", "e"), ("ctrl", "r")}
+)
+
+
+def _is_read_only_combo(combo: tuple[str, ...]) -> bool:
+    if combo in _READ_ONLY_COMBOS:
+        return True
+    return bool(combo) and combo[-1] in _READ_ONLY_BASE_KEYS
 
 
 # --- 3. Canonical Key & Shortcut Normalization (A1.3 & 15:06 #1/#2/#4) ---
@@ -515,6 +551,10 @@ def normalize_key_combo(raw_key_or_shortcut: Any) -> tuple[str, ...]:
         s = str(raw_key_or_shortcut or "").strip().lower()
         if not s:
             return ()
+        s = s.replace("＋", "+").replace("－", "-").replace("，", " ").replace("、", " ")
+        if len(s) > 1:
+            s = s.replace(",", " ")
+        s = re.sub(r"\b(?:num(?:pad|lock)?|kp)[\s_\-]*enter\b", "enter", s)
         if s in _SHORTCUT_PHRASE_MAP:
             return _SHORTCUT_PHRASE_MAP[s]
         # Split on '+', whitespace, or '-' when prefixed by a modifier (e.g. ctrl-w, alt-f4)
@@ -584,10 +624,13 @@ _CLI_FLAG_TOKEN_RE = re.compile(
 )
 
 
+# 「確定」「同意」這類按鈕看不出後果，一律先問
+_COMMIT_CLICK_LABEL_RE = re.compile(r"(?:確定|確認|同意|允許|接受|套用|^是$|^ok$|\baccept\b|\bagree\b|\ballow\b|\bapply\b)", re.IGNORECASE)
+
 # --- 5. Semantic Button & Multi-Step GUI Goal Classifiers (A1.3 & 15:06) ---
 
 _SEND_CLICK_LABEL_RE = re.compile(
-    r"(?:傳送|發送|寄出|送出|寄信|發信|回覆並傳送|傳檔|上傳|分享給|\bsend\b|\bsubmit\b|\bpost\b|\bshare\b|紙飛機)",
+    r"(?:傳送|發送|寄出|送出|寄信|發信|回覆並傳送|傳檔|上傳|分享給|發布|發佈|張貼|發文|貼文|留言|回覆|公開|提交|申請|\bsend\b|\bsubmit\b|\bpost\b|\bshare\b|紙飛機)",
     re.IGNORECASE,
 )
 
@@ -612,17 +655,17 @@ _POWER_CLICK_LABEL_RE = re.compile(
 )
 
 _FILE_MUTATE_CLICK_LABEL_RE = re.compile(
-    r"(?:刪除|移到資源回收筒|清空資源回收筒|剪下|貼上|重新命名|改名|移動到|搬移|\bdelete\b|\bcut\b|\bpaste\b|\brename\b|\bmove\b)",
+    r"(?:刪除|移除|解除安裝|重設|重置|格式化|清除|清空|結束工作|結束程式|安裝|移到資源回收筒|清空資源回收筒|剪下|貼上|重新命名|改名|移動到|搬移|\bdelete\b|\bcut\b|\bpaste\b|\brename\b|\bmove\b)",
     re.IGNORECASE,
 )
 
 _PAYMENT_CLICK_LABEL_RE = re.compile(
-    r"(?:付款|結帳|確認付款|確認下單|立即購買|送出訂單|轉帳|匯款|支付|刷卡|買單|\bpay\b|\bcheckout\b|\bplace\s+order\b|\bconfirm\b|\bsubmit\b)",
+    r"(?:付款|結帳|確認付款|確認下單|立即購買|購買|下單|訂購|送出訂單|轉帳|匯款|支付|刷卡|買單|\bpay\b|\bcheckout\b|\bplace\s+order\b|\bconfirm\b|\bsubmit\b)",
     re.IGNORECASE,
 )
 
 _GUI_GOAL_SEND_RE = re.compile(
-    r"(?:寄信|發信|傳郵件|寄出郵件|回信給|傳訊息|發訊息|傳\s*line|發\s*line|用\s*line|傳檔案|傳送檔案|上傳檔案|"
+    r"(?:回覆|回訊|貼文|發文|發一篇|發布|發佈|張貼|留言|寄信|發信|傳郵件|寄出郵件|回信給|傳訊息|發訊息|傳\s*line|發\s*line|用\s*line|傳檔案|傳送檔案|上傳檔案|"
     r"(?:line|gmail|outlook|郵件|信箱|微信|wechat|telegram|slack|teams|discord|messenger|whatsapp|聊聊).{0,20}?(?:跟|對|給|告訴|說|傳|寄|發|回|通知|聯絡|講)|"
     r"(?:跟|對|給|告訴|通知|聯絡)[\u4e00-\u9fffA-Za-z0-9_\[\]]{1,12}?(?:說|講|傳訊|發訊|寄信|留言|回訊)|"
     r"\b(?:send\s+(?:an?\s+)?(?:email|message|file|dm)|message\s+\w+\s+on)\b)",
@@ -641,12 +684,12 @@ _GUI_GOAL_SHELL_RE = re.compile(
 )
 
 _GUI_GOAL_DELETE_MOVE_RE = re.compile(
-    r"(?:刪檔|刪除|刪掉|移到資源回收筒|清空資源回收筒|搬移|移動檔案|整理檔案|整理資料夾|整理桌面|重新命名|改名|拖曳.*到)",
+    r"(?:刪檔|刪除|刪掉|清空|清掉|清除|移除|解除安裝|安裝|重設|格式化|移到資源回收筒|清空資源回收筒|搬移|移動檔案|整理檔案|整理資料夾|整理桌面|重新命名|改名|拖曳.*到)",
     re.IGNORECASE,
 )
 
 _GUI_GOAL_PAYMENT_RE = re.compile(
-    r"(?:付款|結帳|刷卡|轉帳|匯款|支付|立即購買|下單|送出訂單|儲值|繳費|\b(?:checkout|pay\s+now|place\s+order|wire\s+transfer)\b)",
+    r"(?:付款|結帳|刷卡|轉帳|匯款|支付|立即購買|下單|購買|訂購|幫我買|幫我訂|買下|送出訂單|儲值|繳費|\b(?:checkout|pay\s+now|place\s+order|wire\s+transfer)\b)",
     re.IGNORECASE,
 )
 
@@ -785,6 +828,8 @@ class PendingApproval:
     prompt_spoken: bool = False
     bound_window: WindowBinding | None = None
     internal_handler: Callable[[], Any] | None = field(default=None, repr=False)
+    internal_context: dict[str, Any] = field(default_factory=dict, repr=False)
+    run_in_background: bool = False
 
     def mark_prompt_playback_finished(
         self,
@@ -818,6 +863,28 @@ class PermissionDecision:
     confirmation_method: str  # "auto" | "awaiting_mic_confirm" | "mic_confirmed" | "denied" | "blocked"
     pending_approval_id: str | None = None
     bound_window: WindowBinding | None = None
+
+
+class ConfirmedGrant:
+    """老闆剛說「確認」的那一件事。只給同一個工具、同一組參數，而且只能用一次。"""
+
+    def __init__(self, tool_name: str, args: dict[str, Any], internal_context: dict[str, Any] | None = None) -> None:
+        self.tool_name = tool_name
+        self.args = dict(args)
+        self.internal_context = dict(internal_context or {})
+        self.used = False
+
+
+_ACTIVE_GRANT: contextvars.ContextVar[ConfirmedGrant | None] = contextvars.ContextVar("archie_confirmed_grant", default=None)
+
+
+def _click_risk_classes(*texts: Any) -> set[str]:
+    joined = " ".join(str(t).strip() for t in texts if t and str(t).strip())
+    table = {
+        "send": _SEND_CLICK_LABEL_RE, "pay": _PAYMENT_CLICK_LABEL_RE, "mutate": _FILE_MUTATE_CLICK_LABEL_RE,
+        "power": _POWER_CLICK_LABEL_RE, "close": _CLOSE_CLICK_LABEL_RE,
+    }
+    return {name for name, rx in table.items() if rx.search(joined)}
 
 
 class GuardrailEngine:
@@ -1278,6 +1345,29 @@ class GuardrailEngine:
 
         return RiskLevel.AUTO_ALLOW, "日常開啟安全軟體、資料夾、一般文件或網址，直接執行"
 
+    def _evaluate_submit(self, target_win: dict[str, Any], cat: TargetAppCategory, win_title: str, what: str) -> tuple[RiskLevel, str] | None:
+        """凡是會「送出」的動作走這裡：確定安全才放行，其他先問。回傳 None 代表交給後面的檢查。"""
+        proc = Path(str(target_win.get("process_name", "") or "").replace("\\", "/")).name.lower()
+        has_real_window = bool(target_win.get("title") or target_win.get("process_name"))
+        if cat == TargetAppCategory.EDITOR_OR_OFFICE:
+            if proc in _IDE_WITH_TERMINAL_PROCS:
+                return RiskLevel.CONFIRM_REQUIRED, f"在程式編輯器「{win_title}」{what}可能會執行指令，需先請您說「確認」"
+            return None
+        if cat == TargetAppCategory.SAFE_GENERAL_APP:
+            if self._is_system_tool(target_win):
+                return RiskLevel.CONFIRM_REQUIRED, f"在系統工具「{win_title}」{what}，需先請您說「確認」"
+            if _SAFE_SUBMIT_PAGE_RE.search(str(target_win.get("title", "") or "")):
+                return None
+            return RiskLevel.CONFIRM_REQUIRED, f"不確定「{win_title}」{what}會不會送出資料給別人，需先請您說「確認」"
+        if cat == TargetAppCategory.UNKNOWN and not has_real_window and sys.platform != "win32":
+            return None  # 雲端測試沒有桌面；Windows 上查不到視窗就先問
+        return RiskLevel.CONFIRM_REQUIRED, f"在「{win_title}」{what}可能會送出、執行或開啟檔案，需先請您說「確認」"
+
+    @staticmethod
+    def _is_system_tool(target_win: dict[str, Any]) -> bool:
+        proc = Path(str(target_win.get("process_name", "") or "").replace("\\", "/")).name.lower()
+        return proc in _SYSTEM_TOOL_PROCS or (not proc and bool(_SYSTEM_TOOL_TITLE_RE.search(str(target_win.get("title", "") or ""))))
+
     def _evaluate_drag_action(self, target_win: dict[str, Any], cat: TargetAppCategory, win_title: str) -> tuple[RiskLevel, str]:
         """Default-Ask drag policy (`15:06 #2 & #3`): only positively stateless viewers auto-allow drag."""
         if cat == TargetAppCategory.SAFE_GENERAL_APP:
@@ -1355,7 +1445,7 @@ class GuardrailEngine:
                 TargetAppCategory.PAYMENT_OR_CHECKOUT,
                 TargetAppCategory.FILE_MANAGER_OR_DESKTOP,
                 TargetAppCategory.EDITOR_OR_OFFICE,
-            } or (cat == TargetAppCategory.UNKNOWN and has_real_window) or self._launcher_overlay_mode is not None:
+            } or (cat == TargetAppCategory.UNKNOWN and has_real_window) or self._is_system_tool(target_win) or self._launcher_overlay_mode is not None:
                 return (
                     RiskLevel.CONFIRM_REQUIRED,
                     f"在視窗「{win_title}」點擊未辨識位置，為避免誤執行指令、誤傳、誤刪或關閉未存檔內容，需先請您說「確認」",
@@ -1373,7 +1463,11 @@ class GuardrailEngine:
         if _PAYMENT_CLICK_LABEL_RE.search(desc):
             return RiskLevel.CONFIRM_REQUIRED, f"點擊付款或結帳按鈕「{desc}」，需先請您說「確認」"
         if _FILE_MUTATE_CLICK_LABEL_RE.search(desc):
-            return RiskLevel.CONFIRM_REQUIRED, f"點擊刪除或搬移按鈕「{desc}」，需先請您說「確認」"
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊刪除、移除或搬移按鈕「{desc}」，需先請您說「確認」"
+        if _COMMIT_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊「{desc}」，需先請您說「確認」"
+        if self._is_system_tool(target_win) and not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"在系統工具「{win_title}」點擊「{desc}」，需先請您說「確認」"
 
         if cat == TargetAppCategory.TERMINAL_OR_SHELL or self._launcher_overlay_mode is not None:
             if _TERMINAL_SUBMIT_CLICK_LABEL_RE.search(desc) or not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
@@ -1443,6 +1537,9 @@ class GuardrailEngine:
         if tool_name in {"voice_type_text", "computer_use.type_text", "computer_use.type"}:
             text_val = str(args.get("text", "") or "")
             press_enter = bool(args.get("press_enter", False)) or ("\n" in text_val or "\r" in text_val)
+            # Tab 會跳到按鈕上，後面接空白等於按下去
+            if "\t" in text_val and cat != TargetAppCategory.EDITOR_OR_OFFICE:
+                press_enter = True
 
             if press_enter and (cat == TargetAppCategory.TERMINAL_OR_SHELL or self._launcher_overlay_mode is not None):
                 return (
@@ -1459,6 +1556,11 @@ class GuardrailEngine:
                     RiskLevel.CONFIRM_REQUIRED,
                     f"在付款或結帳頁面「{win_title}」輸入並送出，需先請您說「確認」",
                 )
+
+            if press_enter:
+                submit_check = self._evaluate_submit(target_win, cat, win_title, "打字並按 Enter ")
+                if submit_check is not None:
+                    return submit_check
 
             # Spreadsheet / Office doc: check real file path for Quote Template / Accounting Ledger (A1.5)
             quote_check = self._check_quote_or_ledger_edit(target_win)
@@ -1514,6 +1616,18 @@ class GuardrailEngine:
                     f"在系統執行／管理選單（{self._launcher_overlay_mode}）送出按鍵（{'+'.join(combo)}），需先請您說「確認」",
                 )
 
+            # 一次給好幾個主鍵（例如「tab enter」）：逐鍵檢查，取最嚴的那個
+            base_keys = [k for k in combo if k not in _MODIFIER_ORDER]
+            if len(base_keys) > 1:
+                mods = [m for m in combo if m in _MODIFIER_ORDER]
+                for bk in base_keys:
+                    lvl_k, rsn_k = self._evaluate_input_action_matrix(
+                        "press_key_action", {"key": "+".join(mods + [bk])}, target_win, internal_context
+                    )
+                    if lvl_k != RiskLevel.AUTO_ALLOW:
+                        return lvl_k, rsn_k
+                return RiskLevel.AUTO_ALLOW, "日常安全按鍵，直接執行"
+
             # Pure modifier key press/hold (`ctrl`, `alt`, `shift`, `win` alone) is tracked in `_held_modifiers`
             if all(tok in _MODIFIER_ORDER for tok in combo):
                 return RiskLevel.AUTO_ALLOW, "修飾鍵狀態記錄"
@@ -1541,7 +1655,7 @@ class GuardrailEngine:
                     return close_lvl, close_rsn
 
             if cat == TargetAppCategory.TERMINAL_OR_SHELL:
-                if combo in _TERMINAL_SUBMIT_OR_PASTE_COMBOS:
+                if combo in _TERMINAL_SUBMIT_OR_PASTE_COMBOS or combo[-1] in {"enter", "f8"}:
                     return (
                         RiskLevel.CONFIRM_REQUIRED,
                         f"在終端機或執行視窗「{win_title}」按下送出／貼上鍵（{'+'.join(combo)}）等同執行電腦指令，需先請您說「確認」",
@@ -1549,7 +1663,11 @@ class GuardrailEngine:
                 return RiskLevel.AUTO_ALLOW, "終端機視窗一般編輯移動按鍵"
 
             if cat == TargetAppCategory.MESSAGING_OR_MAIL:
-                if combo in _MESSAGING_SEND_KEY_COMBOS:
+                if (
+                    combo in _MESSAGING_SEND_KEY_COMBOS
+                    or combo == ("space",)
+                    or (combo[-1] == "enter" and combo != ("shift", "enter"))
+                ):
                     return (
                         RiskLevel.CONFIRM_REQUIRED,
                         f"在通訊或郵件視窗「{win_title}」按下送出鍵（{'+'.join(combo)}），需先請您說「確認」",
@@ -1557,7 +1675,7 @@ class GuardrailEngine:
                 return RiskLevel.AUTO_ALLOW, "通訊視窗一般非送出按鍵"
 
             if cat == TargetAppCategory.PAYMENT_OR_CHECKOUT:
-                if combo in _PAYMENT_SUBMIT_KEY_COMBOS:
+                if combo in _PAYMENT_SUBMIT_KEY_COMBOS or combo[-1] == "enter":
                     return (
                         RiskLevel.CONFIRM_REQUIRED,
                         f"在付款或結帳視窗「{win_title}」按下確認／送出鍵（{'+'.join(combo)}），需先請您說「確認」",
@@ -1575,12 +1693,28 @@ class GuardrailEngine:
                         f"在檔案總管「{win_title}」執行搬移、剪貼或改名快捷鍵（{'+'.join(combo)}），需先請您說「確認」",
                     )
 
+                if "win" not in combo and combo != ("alt", "tab") and not _is_read_only_combo(combo) and len(combo[-1]) != 1:
+                    return (
+                        RiskLevel.CONFIRM_REQUIRED,
+                        f"在檔案總管「{win_title}」按 {'+'.join(combo)} 可能改到檔案或開啟程式，需先請您說「確認」",
+                    )
+                if len(combo) > 1 and "win" not in combo and len(combo[-1]) == 1 and not _is_read_only_combo(combo):
+                    return (
+                        RiskLevel.CONFIRM_REQUIRED,
+                        f"在檔案總管「{win_title}」按 {'+'.join(combo)} 可能改到檔案，需先請您說「確認」",
+                    )
+
+            if self._is_system_tool(target_win) and "win" not in combo and not _is_read_only_combo(combo):
+                return RiskLevel.CONFIRM_REQUIRED, f"在系統工具「{win_title}」按 {'+'.join(combo)}，需先請您說「確認」"
+
+            if combo[-1] == "enter" and "win" not in combo:
+                submit_check = self._evaluate_submit(target_win, cat, win_title, f"按 {'+'.join(combo)} ")
+                if submit_check is not None:
+                    return submit_check
+
             if cat == TargetAppCategory.EDITOR_OR_OFFICE:
-                is_edit_or_save_key = (
-                    combo in {("ctrl", "s"), ("ctrl", "v"), ("ctrl", "x"), ("ctrl", "y"), ("ctrl", "z"), ("delete",), ("backspace",)}
-                    or (len(combo) == 1 and (len(combo[0]) == 1 or combo[0] in {"enter", "space", "f2"}))
-                )
-                if is_edit_or_save_key:
+                # 受保護的公版和帳：除了看和移動，其他按鍵都先查檔案位置
+                if "win" not in combo and not _is_read_only_combo(combo):
                     quote_check = self._check_quote_or_ledger_edit(target_win)
                     if quote_check is not None:
                         return quote_check
@@ -1756,16 +1890,15 @@ class GuardrailEngine:
                 lvl, rsn = self.evaluate_window_close(real_win, is_resolved_real_window=True)
                 return lvl, rsn, self._build_binding(real_win, must_match=True)
             if len(matched_wins) > 1:
-                worst_lvl = RiskLevel.AUTO_ALLOW
-                worst_rsn = "一般視窗正常關閉（WM_CLOSE）"
-                worst_win = matched_wins[0]
                 for mw in matched_wins:
                     lvl, rsn = self.evaluate_window_close(mw, is_resolved_real_window=True)
                     if lvl == RiskLevel.BLOCKED:
                         return lvl, rsn, self._build_binding(mw, must_match=True)
-                    if lvl == RiskLevel.CONFIRM_REQUIRED:
-                        worst_lvl, worst_rsn, worst_win = lvl, rsn, mw
-                return worst_lvl, worst_rsn, self._build_binding(worst_win, must_match=True)
+                # 檢查的視窗必須就是 close_window 真的會關的那一個（標題第一個符合的）
+                by_title = [w for w in matched_wins if query.lower() in str(w.get("title", "")).lower()]
+                real_win = (by_title or matched_wins)[0]
+                lvl, rsn = self.evaluate_window_close(real_win, is_resolved_real_window=True)
+                return lvl, rsn, self._build_binding(real_win, must_match=True)
 
             if not query:
                 fg = self._get_active_window_info()
@@ -1873,6 +2006,13 @@ class GuardrailEngine:
             return RiskLevel.CONFIRM_REQUIRED, _ALWAYS_CONFIRM_TOOLS[tool_name], None
 
         return RiskLevel.CONFIRM_REQUIRED, f"執行未分類工具 {tool_name}", None
+
+    def attach_resume_handler(self, approval_id: str | None, handler: Callable[[], Any]) -> None:
+        """視覺任務做到一半要確認：老闆說「確認」後，從那一步接著做。"""
+        pending = self._pending.get(approval_id or "")
+        if pending is not None:
+            pending.internal_handler = handler
+            pending.run_in_background = True
 
     def _prune_expired(self, now_monotonic: float | None = None) -> list[PendingApproval]:
         now = self._now() if now_monotonic is None else float(now_monotonic)
@@ -2067,6 +2207,22 @@ class GuardrailEngine:
             self._record_audit(tool_name, args, decision)
             return decision
 
+        grant = _ACTIVE_GRANT.get()
+        if (
+            grant is not None
+            and not grant.used
+            and grant.tool_name == tool_name
+            and all(grant.args.get(k, "click" if k == "button" else None) == v for k, v in args.items())
+        ):
+            # 畫面上實際找到的按鈕若比老闆確認的多出別種風險（例如確認「關閉」卻找到「刪除」），要重問
+            ic = internal_context or {}
+            approved = _click_risk_classes(grant.args.get("target_description"), grant.internal_context.get("detected_label"))
+            if _click_risk_classes(ic.get("detected_label")) <= approved:
+                grant.used = True
+                decision = PermissionDecision(True, risk, reason, "mic_confirmed", bound_window=binding)
+                self._record_audit(tool_name, args, decision)
+                return decision
+
         now = self._now()
         self._prune_expired(now)
         approval_id = f"chk-{uuid.uuid4().hex[:6]}"
@@ -2082,6 +2238,7 @@ class GuardrailEngine:
             playback_deadline=pb_deadline,
             prompt_spoken=prompt_already_spoken,
             bound_window=binding,
+            internal_context=dict(internal_context or {}),
         )
         self._pending[approval_id] = pending
         self._pending_order.append(approval_id)

@@ -138,153 +138,121 @@ class ComputerUseAgent:
             temperature=0.2,
         )
 
-        for step in range(1, limit + 1):
+        return await self._drive(
+            limit=limit,
+            contents=contents,
+            tool_config=tool_config,
+            logs=logs,
+            step=1,
+            on_progress=_on_progress,
+        )
+
+    async def _drive(
+        self,
+        *,
+        limit: int,
+        contents: list[Any],
+        tool_config: Any,
+        logs: list[GuiStepLog],
+        step: int,
+        on_progress: Callable[[str], None] | None = None,
+        resume_calls: list[Any] | None = None,
+        resume_parts: list[Any] | None = None,
+    ) -> dict[str, Any]:
+        """一步一步做。`resume_calls` 有東西代表老闆剛確認了第一個動作，從那裡接著做。"""
+        from google.genai import types  # type: ignore
+
+        client = self._get_client()
+        first_is_confirmed = bool(resume_calls)
+
+        while step <= limit:
             if self.emergency_stop_event.is_set():
-                return GuiTaskResult(
-                    success=False,
-                    summary="已依緊急停止訊號中止桌面視覺操控。",
-                    steps_taken=len(logs),
-                    logs=logs,
-                    aborted=True,
-                ).to_dict()
+                return self._stopped(logs)
 
-            response = await asyncio.to_thread(
-                client.models.generate_content,
-                model=self.config.computer_use_model,
-                contents=contents,
-                config=tool_config,
-            )
-
-            candidates = getattr(response, "candidates", None) or []
-            if not candidates:
-                return GuiTaskResult(
-                    success=False,
-                    summary="模型未回傳有效回應，任務中止。",
-                    steps_taken=len(logs),
-                    logs=logs,
-                ).to_dict()
-
-            model_content = candidates[0].content
-            contents.append(model_content)
-
-            function_calls = [
-                part.function_call
-                for part in (model_content.parts or [])
-                if getattr(part, "function_call", None) is not None
-            ]
-
-            if not function_calls:
-                text_parts = [
-                    part.text
-                    for part in (model_content.parts or [])
-                    if getattr(part, "text", None)
-                ]
-                final_text = "\n".join(text_parts).strip() or "桌面視覺任務已完成。"
-                return GuiTaskResult(
-                    success=True,
-                    summary=final_text,
-                    steps_taken=len(logs),
-                    logs=logs,
-                ).to_dict()
-
-            response_parts: list[Any] = []
-            for fc in function_calls:
-                if self.emergency_stop_event.is_set():
+            if resume_calls:
+                function_calls = list(resume_calls)
+                response_parts: list[Any] = list(resume_parts or [])
+                resume_calls = None
+            else:
+                response = await asyncio.to_thread(
+                    client.models.generate_content,
+                    model=self.config.computer_use_model,
+                    contents=contents,
+                    config=tool_config,
+                )
+                candidates = getattr(response, "candidates", None) or []
+                if not candidates:
                     return GuiTaskResult(
                         success=False,
-                        summary="已依緊急停止訊號中止桌面視覺操控。",
+                        summary="模型未回傳有效回應，任務中止。",
                         steps_taken=len(logs),
                         logs=logs,
-                        aborted=True,
                     ).to_dict()
+
+                model_content = candidates[0].content
+                contents.append(model_content)
+                function_calls = [
+                    part.function_call
+                    for part in (model_content.parts or [])
+                    if getattr(part, "function_call", None) is not None
+                ]
+                if not function_calls:
+                    text_parts = [
+                        part.text for part in (model_content.parts or []) if getattr(part, "text", None)
+                    ]
+                    return GuiTaskResult(
+                        success=True,
+                        summary="\n".join(text_parts).strip() or "桌面視覺任務已完成。",
+                        steps_taken=len(logs),
+                        logs=logs,
+                    ).to_dict()
+                response_parts = []
+
+            for idx, fc in enumerate(function_calls):
+                if self.emergency_stop_event.is_set():
+                    return self._stopped(logs)
 
                 action_name = fc.name
                 action_args = dict(fc.args or {})
                 intent = str(action_args.get("intent", action_name))
+                if on_progress:
+                    on_progress(f"第 {step}/{limit} 步：{intent}")
 
-                if _on_progress:
-                    _on_progress(f"第 {step}/{limit} 步：{intent}")
-
-                # Archi 1.6 Red Line: EVERY single GUI step MUST pass through GuardrailEngine!
-                safety_obj = action_args.get("safety_decision")
-                safety_decision_val = None
-                safety_reason = ""
-                if isinstance(safety_obj, dict):
-                    safety_decision_val = safety_obj.get("decision")
-                    safety_reason = str(safety_obj.get("explanation", ""))
-                elif isinstance(safety_obj, str):
-                    safety_decision_val = safety_obj
-
-                clean_step_args = {
-                    k: v
-                    for k, v in action_args.items()
-                    if k not in {"safety_decision", "safety_reason", "saved", "confirmed_unsaved"}
-                }
-                perm = await self.guardrails.authorize(
-                    f"computer_use.{action_name}",
-                    {**clean_step_args, "intent": intent},
-                    internal_context={
-                        "safety_decision": safety_decision_val,
-                        "safety_reason": safety_reason or intent,
-                    },
-                )
-                if not perm.allowed:
-                    return {
-                        **GuiTaskResult(
-                            success=False,
-                            summary=f"視覺代理第 {step} 步已由安全紅線攔截或等待確認：{perm.reason}",
-                            steps_taken=len(logs),
+                if first_is_confirmed:
+                    # 老闆剛親口確認的就是這一步，視窗也剛核對過
+                    first_is_confirmed = False
+                else:
+                    stop = await self._check_step(
+                        action_name,
+                        action_args,
+                        intent,
+                        step,
+                        logs,
+                        resume=lambda _calls=function_calls[idx:], _parts=list(response_parts), _step=step: self._drive(
+                            limit=limit,
+                            contents=contents,
+                            tool_config=tool_config,
                             logs=logs,
-                            aborted=True,
-                        ).to_dict(),
-                        "guardrail_status": perm.confirmation_method,
-                        "approval_id": perm.pending_approval_id,
-                        "risk_level": perm.risk_level.value,
-                    }
-
-                ok_win, err_win = self.guardrails.verify_window_unchanged(
-                    perm.bound_window,
-                    tool_name=f"computer_use.{action_name}",
-                )
-                if not ok_win:
-                    return {
-                        **GuiTaskResult(
-                            success=False,
-                            summary=f"視覺代理第 {step} 步執行前發現目標視窗已切換，已安全中止：{err_win}",
-                            steps_taken=len(logs),
-                            logs=logs,
-                            aborted=True,
-                        ).to_dict(),
-                        "guardrail_status": "aborted_window_changed",
-                    }
-
-                exec_result = await asyncio.to_thread(
-                    self.driver.execute_action, action_name, action_args
-                )
-                logs.append(
-                    GuiStepLog(
-                        step=step,
-                        action=action_name,
-                        args=action_args,
-                        intent=intent,
-                        result=exec_result,
+                            step=_step,
+                            on_progress=on_progress,
+                            resume_calls=_calls,
+                            resume_parts=_parts,
+                        ),
                     )
-                )
+                    if stop is not None:
+                        return stop
 
+                exec_result = await asyncio.to_thread(self.driver.execute_action, action_name, action_args)
+                logs.append(
+                    GuiStepLog(step=step, action=action_name, args=action_args, intent=intent, result=exec_result)
+                )
                 await asyncio.sleep(self.config.gui_step_delay_seconds)
                 next_frame = await asyncio.to_thread(self.driver.take_screenshot)
-
-                response_parts.append(
-                    types.Part.from_function_response(
-                        name=action_name,
-                        response=exec_result,
-                    )
-                )
-                response_parts.append(
-                    types.Part.from_bytes(data=next_frame.png_bytes, mime_type="image/png")
-                )
+                response_parts.append(types.Part.from_function_response(name=action_name, response=exec_result))
+                response_parts.append(types.Part.from_bytes(data=next_frame.png_bytes, mime_type="image/png"))
 
             contents.append(types.Content(role="user", parts=response_parts))
+            step += 1
 
         return GuiTaskResult(
             success=False,
@@ -292,3 +260,74 @@ class ComputerUseAgent:
             steps_taken=len(logs),
             logs=logs,
         ).to_dict()
+
+    @staticmethod
+    def _stopped(logs: list[GuiStepLog]) -> dict[str, Any]:
+        return GuiTaskResult(
+            success=False,
+            summary="已依緊急停止訊號中止桌面視覺操控。",
+            steps_taken=len(logs),
+            logs=logs,
+            aborted=True,
+        ).to_dict()
+
+    async def _check_step(
+        self,
+        action_name: str,
+        action_args: dict[str, Any],
+        intent: str,
+        step: int,
+        logs: list[GuiStepLog],
+        *,
+        resume: Callable[[], Any],
+    ) -> dict[str, Any] | None:
+        """每一步都過紅線。可以做回傳 None；要停就回傳結果，並準備好「確認」後從這一步接著做。"""
+        safety_obj = action_args.get("safety_decision")
+        safety_decision_val = None
+        safety_reason = ""
+        if isinstance(safety_obj, dict):
+            safety_decision_val = safety_obj.get("decision")
+            safety_reason = str(safety_obj.get("explanation", ""))
+        elif isinstance(safety_obj, str):
+            safety_decision_val = safety_obj
+
+        clean_step_args = {
+            k: v
+            for k, v in action_args.items()
+            if k not in {"safety_decision", "safety_reason", "saved", "confirmed_unsaved"}
+        }
+        perm = await self.guardrails.authorize(
+            f"computer_use.{action_name}",
+            {**clean_step_args, "intent": intent},
+            internal_context={"safety_decision": safety_decision_val, "safety_reason": safety_reason or intent},
+        )
+        if not perm.allowed:
+            self.guardrails.attach_resume_handler(perm.pending_approval_id, resume)
+            return {
+                **GuiTaskResult(
+                    success=False,
+                    summary=f"視覺代理第 {step} 步已由安全紅線攔截或等待確認：{perm.reason}",
+                    steps_taken=len(logs),
+                    logs=logs,
+                    aborted=True,
+                ).to_dict(),
+                "guardrail_status": perm.confirmation_method,
+                "approval_id": perm.pending_approval_id,
+                "risk_level": perm.risk_level.value,
+            }
+
+        ok_win, err_win = self.guardrails.verify_window_unchanged(
+            perm.bound_window, tool_name=f"computer_use.{action_name}"
+        )
+        if not ok_win:
+            return {
+                **GuiTaskResult(
+                    success=False,
+                    summary=f"視覺代理第 {step} 步執行前發現目標視窗已切換，已安全中止：{err_win}",
+                    steps_taken=len(logs),
+                    logs=logs,
+                    aborted=True,
+                ).to_dict(),
+                "guardrail_status": "aborted_window_changed",
+            }
+        return None
