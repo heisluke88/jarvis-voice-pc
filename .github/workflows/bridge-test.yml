@@ -1,0 +1,24 @@
+name: bridge-test
+on:
+  push:
+    branches: [bridge-ci]
+permissions:
+  contents: read
+jobs:
+  win:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: test
+        working-directory: 交代單/橋審查
+        run: node test.mjs
+      - name: test without sh on PATH (like the owner's PC)
+        working-directory: 交代單/橋審查
+        shell: pwsh
+        run: |
+          $env:Path = ($env:Path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'sh.exe')) }) -join ';'
+          Get-Command sh -ErrorAction SilentlyContinue
+          node test.mjs
