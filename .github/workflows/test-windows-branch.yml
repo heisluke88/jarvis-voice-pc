@@ -11,6 +11,8 @@ jobs:
   test:
     runs-on: windows-latest
     timeout-minutes: 20
+    permissions:
+      contents: write  # 只用來把測試版放到 archie-1.6-exe 分支
     defaults:
       run:
         working-directory: jarvis_brain
@@ -46,3 +48,11 @@ jobs:
           name: Archie-1.6-test
           path: jarvis_brain/dist/Archie-1.6-test.exe
           retention-days: 7
+      - name: put test exe on its own branch
+        shell: bash
+        run: |
+          D="$(mktemp -d)"; cp dist/Archie-1.6-test.exe "$D/"; cd "$D"
+          sha256sum Archie-1.6-test.exe > SHA256.txt; echo "source ${GITHUB_SHA}" >> SHA256.txt
+          git init -q -b archie-1.6-exe; git add -A
+          git -c user.name=ci -c user.email=ci@users.noreply.github.com commit -qm "Archie 1.6 test exe ${GITHUB_SHA}"
+          git push -qf "https://x-access-token:${{ github.token }}@github.com/${GITHUB_REPOSITORY}.git" archie-1.6-exe
