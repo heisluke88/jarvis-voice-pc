@@ -21,7 +21,13 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Awaitable, Callable
 
-from jarvis.brain.guardrails import GuardrailEngine, MicConfirmationToken, WindowBinding
+from jarvis.brain.guardrails import (
+    _ACTIVE_GRANT,
+    ConfirmedGrant,
+    GuardrailEngine,
+    MicConfirmationToken,
+    WindowBinding,
+)
 from jarvis.brain.privacy import DEFAULT_VAULT, PrivacyVault
 
 
@@ -215,13 +221,19 @@ class TaskRouter:
         ok, msg, pending = self.guardrails.verify_mic_confirmation(token, approval_id=approval_id)
         if not ok or pending is None:
             return {"status": "denied", "message": msg}
-        return await self._execute_authorized(
-            pending.tool_name,
-            pending.args,
-            bound_window=pending.bound_window,
-            internal_handler=pending.internal_handler,
-            on_background_complete=on_background_complete,
-        )
+        # 把「剛確認的這一件事」帶進去，工具自己再審一次時才不會又問一遍
+        ctx_token = _ACTIVE_GRANT.set(ConfirmedGrant(pending.tool_name, pending.args, pending.internal_context))
+        try:
+            return await self._execute_authorized(
+                pending.tool_name,
+                pending.args,
+                bound_window=pending.bound_window,
+                internal_handler=pending.internal_handler,
+                internal_in_background=pending.run_in_background,
+                on_background_complete=on_background_complete,
+            )
+        finally:
+            _ACTIVE_GRANT.reset(ctx_token)
 
     @staticmethod
     def _signature(tool_name: str, args: dict[str, Any]) -> str:
@@ -299,6 +311,7 @@ class TaskRouter:
         *,
         bound_window: WindowBinding | None = None,
         internal_handler: Callable[[], Any] | None = None,
+        internal_in_background: bool = False,
         on_background_complete: Callable[[BackgroundTask], Awaitable[None]] | None = None,
     ) -> dict[str, Any]:
         # A1.1: Re-verify bound window (`hwnd`, title, process) right before execution!
@@ -307,6 +320,12 @@ class TaskRouter:
             out = {"status": "aborted_window_changed", "message": err_win}
             self._emit_action({"phase": "blocked", "tool": tool_name, "args": args, "result": out})
             return out
+
+        if internal_handler is not None and internal_in_background:
+            sig = self._signature(tool_name, args)
+            return self._spawn_background(
+                tool_name, args, sig, lambda **_ignored: internal_handler(), on_background_complete
+            )
 
         if internal_handler is not None:
             self._emit_action({"phase": "starting", "tool": tool_name, "args": args})
@@ -388,6 +407,27 @@ class TaskRouter:
                 if asyncio.iscoroutine(res) or isinstance(res, Awaitable):
                     res = await res
                 bg.result = res
+                waiting_id = res.get("approval_id") if isinstance(res, dict) else None
+                if waiting_id and res.get("guardrail_status") == "awaiting_mic_confirm":
+                    # 做到一半要老闆確認：還沒完成，不可以記成做好了
+                    bg.status = TaskStatus.DENIED
+                    bg.progress_note = "等您說「確認」才會繼續"
+                    self._emit_action(
+                        {
+                            "phase": "awaiting_confirmation",
+                            "tool": tool_name,
+                            "args": args,
+                            "task_id": task_id,
+                            "result": {"approval_id": waiting_id, "reason": res.get("summary", "")},
+                        }
+                    )
+                    return
+                if isinstance(res, dict) and (res.get("success") is False or res.get("ok") is False):
+                    bg.status = TaskStatus.FAILED
+                    bg.error = str(res.get("summary") or res.get("error") or "沒有完成")
+                    bg.progress_note = f"沒有完成：{bg.error}"
+                    self._emit_action({"phase": "failed", "tool": tool_name, "args": args, "task_id": task_id, "error": bg.error})
+                    return
                 bg.status = TaskStatus.COMPLETED
                 bg.progress_note = "已完成"
                 self._record_successful_execution(tool_name, args, res)
