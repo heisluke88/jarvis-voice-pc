@@ -8,12 +8,12 @@ const log=s=>{try{fs.appendFileSync(path.join(ROOT,'紀錄.txt'),now()+' '+s+'\n
 let quit=false;const stop=()=>has(ROOT,'停.txt'),beat=()=>{try{put(ROOT,'開著.txt',now()+' '+C.VER+'\n')}catch{}};
 const RULE='目前資料夾是影本，交代單講的工作資料夾就是這裡，照平常做：可以改檔、刪檔、跑測試，做完由橋比對後才換上去。只有花錢、傳給別人、改權限或排程、雷電這四種做不到；真的需要時就停下來，在結果.md 單獨寫一行：「需要老闆同意：花錢或傳給別人｜要做什麼、多少錢、給誰｜網址：要連的網域」，或「需要老闆同意：改權限或排程或雷電｜要做什麼、影響什麼｜指令：確切的一行指令」（這種由橋在老闆同意後執行，你不用自己跑）。不准自己寫 .agents、.claude 這類自動執行設定。不開視窗、不出聲。用臺灣繁體中文。沒做到、沒測到的照實寫。做完把結果寫進目前資料夾的 結果.md。';
 // 不管有沒有同意，AI 的指令永遠只在隔離區跑。同意花錢／傳送，只多開那幾個網域
-function lock(j,ok,hosts){const s=ok?{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{allow:hosts.map(h=>`read_url(${h})`),deny:['unsandboxed(*)','execute_url(*)','mcp(*)']}}:{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{deny:['unsandboxed(*)','read_url(*)','execute_url(*)','mcp(*)']}};const f=path.join(SAFE,'鎖',j.id+'.json');C.save(path.dirname(f),path.basename(f),s);return f}
+function lock(j,ok,hosts){const f=path.join(SAFE,'鎖',j.id+'.json');C.save(path.dirname(f),path.basename(f),C.lockOf(ok,hosts));return f}
 // 老闆平常的設定如果有「一律允許」，會蓋過隔離，所以先擋下來講清楚
-function leak(){const s=json(T?SAFE:path.join(os.homedir(),'.gemini','antigravity-cli'),'settings.json',{});if((s.permissions?.allow||[]).length||s.allowNonWorkspaceAccess||s.toolPermission==='always-proceed')return '反重力的平常設定有「一律允許」，隔離會失效';const g=json(T?SAFE:path.join(os.homedir(),'.gemini','config'),'hooks.json',null);return g&&Object.keys(g).length?'反重力有全域自動執行設定（hooks.json），會跑在隔離區外':''}
+function leak(){const s=json(T?SAFE:path.join(os.homedir(),'.gemini','antigravity-cli'),'settings.json',{});if((s.permissions?.allow||[]).length||s.allowNonWorkspaceAccess||s.toolPermission==='always-proceed')return '反重力的平常設定有「一律允許」，隔離會失效';const g=json(T?SAFE:path.join(os.homedir(),'.gemini','config'),'hooks.json',null);if(g&&Object.keys(g).length&&json(SAFE,'鉤子同意.json',{}).h!==C.hash(JSON.stringify(g)))return '反重力有全域自動執行設定（hooks.json），老闆還沒看過同意';return conf.needCheck&&!C.checked(SAFE,EXE.反重力.exe)?'反重力的鎖還沒通過自檢（請老闆叫任一視窗做「橋自檢」）':''}
 const PASS=/^(path|pathext|systemroot|systemdrive|windir|comspec|temp|tmp|home|homedrive|homepath|userprofile|username|appdata|localappdata|programdata|programfiles.*|commonprogram.*|lang|lc_.*|os|processor_.*|number_of_processors|https?_proxy|no_proxy|node_extra_ca_certs)$/i;
 function run(j,dir,prompt,ok,hosts=[]){return new Promise(done=>{const E=EXE[j.side],t0=Date.now();let out='',err='',why='',last=Date.now(),sig='';
-  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>PASS.test(k)||(T&&k.startsWith('MB_'))));if(ok?.includes('花錢'))for(const k of conf.payKeys||[])if(process.env[k])env[k]=process.env[k];
+  const env=Object.fromEntries(Object.entries(process.env).filter(([k])=>PASS.test(k)||(T&&k.startsWith('MB_'))));env.NoDefaultCurrentDirectoryInExePath='1';if(ok?.includes('花錢'))for(const k of conf.payKeys||[])if(process.env[k])env[k]=process.env[k];
   const a=j.side==='反重力'?['--new-project','--no-server','--sandbox','--mode','accept-edits','--settings',lock(j,ok,hosts),'--disable-slash-commands','--print-timeout','8h0m0s','--output-format','text','--print',prompt]:['-p',prompt,'--permission-mode','acceptEdits','--strict-mcp-config','--restricted',...(ok&&hosts.length?['--tools','Read,Edit,Write,Glob,Grep,WebFetch','--allowedTools',...hosts.map(h=>`WebFetch(domain:${h})`)]:[])];
   const c=spawn(E.exe,[...E.pre,...a],{cwd:dir,env:T?{...env,JOB:j.name,OPEN:ok?'1':''}:env,windowsHide:true,detached:!WIN,stdio:['ignore','pipe','pipe']});
   const kill=x=>{if(why)return;why=x;if(WIN)spawnSync('taskkill',['/PID',String(c.pid),'/T','/F'],{windowsHide:true});else try{process.kill(-c.pid,'SIGKILL')}catch{}};
@@ -30,21 +30,10 @@ function next(j){const s=json(j.dir,'設定.json',{}),max=conf.maxPerHour||60;
 function finish(j,ok,msg){put(j.dir,ok?'做完了.txt':'沒做成.txt',now()+' '+msg+'\n');tell(j,ok?'做完':'沒做成：'+msg);C.burn(SAFE,j);if(ok)try{next(j)}catch(e){tell(j,'下一張單沒開成：'+e.message)}}
 const HOST=/(?:^|[\s、,，:：\/])((?:[a-z0-9-]+\.)+[a-z]{2,})(?=$|[\s、,，\/:])/gi,hostsOf=s=>[...new Set([...String(s).matchAll(HOST)].map(m=>m[1].toLowerCase()))].slice(0,5);
 // 電腦上跳一張視窗給老闆按。由系統畫、橋自己收，AI 在隔離區碰不到；沒聲音，預設停在「不同意」
-const PS=`param($f)
-Add-Type -AssemblyName System.Windows.Forms,System.Drawing
-$t=[IO.File]::ReadAllText($f,[Text.Encoding]::UTF8)
-$w=New-Object Windows.Forms.Form;$w.Text='橙藝的橋：要你同意';$w.Size='760,520';$w.StartPosition='CenterScreen';$w.TopMost=$true;$w.Font='Microsoft JhengHei UI,13'
-$x=New-Object Windows.Forms.TextBox;$x.Multiline=$true;$x.ReadOnly=$true;$x.ScrollBars='Vertical';$x.SetBounds(16,16,712,390);$x.Text=$t;$x.TabStop=$false
-$n=New-Object Windows.Forms.Button;$n.Text='不同意';$n.SetBounds(440,420,130,46);$n.DialogResult='No'
-$y=New-Object Windows.Forms.Button;$y.Text='同意這一次';$y.SetBounds(590,420,140,46);$y.DialogResult='Yes'
-$w.Controls.AddRange(@($n,$y,$x));$w.ActiveControl=$n
-Add-Type -Namespace B -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern bool ShowWindow(IntPtr h,int n);'
-$w.Add_Shown({[void][B.U]::ShowWindow($w.Handle,5);$w.TopMost=$true;$w.BringToFront()})
-$r=$w.ShowDialog();if($r -eq 'Yes'){exit 11}elseif($r -eq 'No'){exit 12}else{exit 13}`;
 let asking=null;const later=new Map();
 function askBoss(){if(asking||(!T&&(!WIN||conf.dialog===false))||(T&&!process.env.MB_ASK))return;const j=C.jobs(ROOT).filter(x=>C.state(x.dir)==='等老闆同意'&&(later.get(x.id)||0)<Date.now()).sort((a,b)=>a.id-b.id)[0],h=j&&C.held(SAFE,j);if(!h)return;
   const f=path.join(SAFE,'問.txt'),m=JSON.stringify(h);fs.writeFileSync(f,`第 ${j.id} 號　${j.name.replace(/^\d+_/,'')}（${j.side}）\r\n要你同意：${h.kinds.join('、')}\r\n\r\n${h.say.replace(/\r?\n/g,'\r\n')}${h.cmd?'\r\n\r\n同意後會執行這一行：\r\n'+h.cmd:''}${h.hosts?.length?'\r\n\r\n只開放連到：'+h.hosts.join('、'):''}\r\n\r\n只有這一張、只用一次。關掉視窗＝晚點再問。`);
-  let c;if(T)c=spawn(process.execPath,[process.env.MB_ASK,f],{env:process.env,windowsHide:true,stdio:'ignore'});else{put(SAFE,'問.ps1','\ufeff'+PS);c=spawn('powershell',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',path.join(SAFE,'問.ps1'),f],{windowsHide:true,stdio:'ignore'})}
+  let c;if(T)c=spawn(process.execPath,[process.env.MB_ASK,f],{env:process.env,windowsHide:true,stdio:'ignore'});else{put(SAFE,'問.ps1','\ufeff'+C.PS);c=spawn('powershell',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-WindowStyle','Hidden','-File',path.join(SAFE,'問.ps1'),f],{windowsHide:true,stdio:'ignore'})}
   asking=c;c.on('error',()=>{asking=null;later.set(j.id,Date.now()+36e5)});c.on('close',x=>{asking=null;if(quit||C.state(j.dir)!=='等老闆同意')return;if(JSON.stringify(C.held(SAFE,j))!==m)return;if(x===11)C.approve(SAFE,j,C.YES);else if(x===12){away(j.dir,'等同意.txt');finish(j,false,'老闆不同意，原檔沒動')}else later.set(j.id,Date.now()+(T?400:36e5))})}
 // 權限、排程、雷電：不交給 AI 做，橋只執行老闆看過的那一行
 function runCmd(j,h){return new Promise(r=>{const o=!WIN?spawn('sh',['-c',h.cmd],{cwd:F.desk(SAFE,j),stdio:['ignore','pipe','pipe']}):spawn('powershell',['-NoProfile','-NonInteractive','-Command','[Console]::OutputEncoding=[Text.Encoding]::UTF8;$OutputEncoding=[Text.Encoding]::UTF8;'+h.cmd],{cwd:F.desk(SAFE,j),windowsHide:true,stdio:['ignore','pipe','pipe']});let s='';const k=setTimeout(()=>o.kill(),T?30000:600000);for(const x of [o.stdout,o.stderr])x.on('data',d=>{if(s.length<2e5)s+=d});o.on('error',e=>{clearTimeout(k);r([-1,e.message])});o.on('close',c=>{clearTimeout(k);r([c,s])})})}
