@@ -24,8 +24,10 @@ try{
   # 舊的開機自動打開：啟動資料夾、排程、登錄
   $sh=New-Object -ComObject WScript.Shell
   foreach($f in @(Get-ChildItem -File $startup -ErrorAction SilentlyContinue)){
-    if($f.Name -eq '橙藝的橋.lnk'){continue}
-    if($f.Extension -eq '.lnk'){$l=$sh.CreateShortcut($f.FullName); $text="$($l.TargetPath) $($l.Arguments)"}
+    if($f.Name -eq '橙藝的橋.vbs'){continue}
+    if($f.Extension -eq '.lnk'){
+      # 這個元件開不了有些文字的路徑，先抄成英文檔名再讀
+      $tmp=Join-Path $env:TEMP ('cy-' + [guid]::NewGuid().ToString('N') + '.lnk'); Copy-Item $f.FullName $tmp; $l=$sh.CreateShortcut($tmp); $text="$($l.TargetPath) $($l.Arguments)"; Remove-Item -Force $tmp}
     elseif($f.Extension -match '^\.(vbs|cmd|bat|ps1)$'){$text=Get-Content -Raw $f.FullName}
     else{continue}
     if($text -match $pat){Move-Item -Force $f.FullName (Join-Path $keep "開機\$($f.Name)"); $log.links=@($log.links)+$f.Name; Save-Log; Say "收起舊的開機捷徑：$($f.Name)"}
@@ -51,10 +53,7 @@ try{
   $cmd="$q$node$q $q$(Join-Path $safe 'watch.mjs')$q $q$($cfg.root)$q"
   $vbs=Join-Path $safe 'run.vbs'
   Set-Content -Encoding Unicode $vbs ('CreateObject("WScript.Shell").Run "' + $cmd.Replace('"','""') + '", 0, False')
-  $l=$sh.CreateShortcut((Join-Path $startup '橙藝的橋.lnk'))
-  $l.TargetPath=Join-Path $env:WINDIR 'System32\wscript.exe'
-  $l.Arguments="$q$vbs$q"
-  $l.Save()
+  Copy-Item -Force $vbs (Join-Path $startup '橙藝的橋.vbs')
   $t0=Get-Date
   Start-Process (Join-Path $env:WINDIR 'System32\wscript.exe') -ArgumentList "$q$vbs$q"
   $beat=Join-Path $cfg.root '開著.txt'

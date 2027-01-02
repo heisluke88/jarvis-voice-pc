@@ -8,7 +8,7 @@ function Done($s){Write-Host $s; if(-not $env:BRIDGE_NOPAUSE){Read-Host '按 Ent
 try{
   if(-not (Test-Path $rec)){Done '沒有舊版紀錄，什麼都沒改。'; exit 1}
   $log=Get-Content -Raw -Encoding UTF8 $rec | ConvertFrom-Json
-  Remove-Item -Force (Join-Path $startup '橙藝的橋.lnk') -ErrorAction SilentlyContinue
+  Remove-Item -Force (Join-Path $startup '橙藝的橋.vbs') -ErrorAction SilentlyContinue
   $mine=[regex]::Escape($safe)
   $now=@(Get-CimInstance Win32_Process -Filter "Name='node.exe' or Name='wscript.exe'" | Where-Object { $_.CommandLine -match $mine })
   foreach($p in @($now | Sort-Object { if($_.CommandLine -match 'mailbox\.mjs'){1}else{0} })){Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue}
