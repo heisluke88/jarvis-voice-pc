@@ -307,6 +307,44 @@ class LiveTestBudgetGuard:
         charge_floor = max(float(estimated_usd), self.conservative_turn_floor_usd)
         self._in_flight_sentence = (str(category), str(prompt), charge_floor)
 
+    def record_failed_attempt_charge(
+        self,
+        *,
+        category: str,
+        prompt: str,
+        estimated_usd: float,
+        reason_code: str,
+    ) -> SentenceCostEntry:
+        """Charge pre-send estimate (> 0) for a failed attempt without locking (unless budget/max reached)."""
+        in_flight = self._in_flight_sentence
+        self._in_flight_sentence = None
+        charge_usd = max(
+            float(estimated_usd or 0.0),
+            in_flight[2] if in_flight is not None else 0.0,
+            self.conservative_turn_floor_usd,
+        )
+        safe_reason = self._sanitize_reason(reason_code)
+        self.sentences_sent += 1
+        self.spent_usd += charge_usd
+        self._observed_turn_costs.append(charge_usd)
+        entry = SentenceCostEntry(
+            index=self.sentences_sent,
+            category=category,
+            prompt=prompt,
+            estimated_before_send_usd=charge_usd,
+            actual_turn_usd=charge_usd,
+            cumulative_usd=self.spent_usd,
+            honesty_ok=False,
+            status=f"failed_charged_estimate:{safe_reason[:96]}",
+        )
+        self.entries.append(entry)
+        if self.spent_usd >= self.approved_usd:
+            self._trip_lock("approved_budget_reached")
+            raise LiveTestLockedError(
+                f"累計金額已達核准上限（${self.spent_usd:.4f} >= ${self.approved_usd:.4f}），立即停止並斷線。"
+            )
+        return entry
+
     def _charge_estimated_and_halt(
         self,
         *,

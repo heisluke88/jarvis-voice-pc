@@ -299,6 +299,7 @@ async def run_live_35_once(
     out_path: Path,
     *,
     start_sentence: int = 1,
+    only_sentences: set[int] | None = None,
     prior_metrics: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Execute the single approved live run ONLY with `GEMINI_PAID_API_KEY` (`15:42 #3`)."""
@@ -348,7 +349,12 @@ async def run_live_35_once(
         turn_done = asyncio.Event()
         mid_speech_ev = asyncio.Event()
         connect_error: list[str] = []
-        tool_state = {"in_flight": 0, "awaiting_post_tool_turn": False, "tool_response_sent": False}
+        tool_state = {
+            "in_flight": 0,
+            "awaiting_post_tool_turn": False,
+            "tool_response_sent": False,
+            "saw_post_tool_output": False,
+        }
         captured: dict[str, Any] = {
             "step_ums": [None],
             "text": "",
@@ -418,6 +424,13 @@ async def run_live_35_once(
                 tool_state["in_flight"] += 1
                 tool_state["awaiting_post_tool_turn"] = True
                 tool_state["tool_response_sent"] = False
+                tool_state["saw_post_tool_output"] = False
+            sc = getattr(message, "server_content", None)
+            if sc is not None and tool_state["awaiting_post_tool_turn"] and tool_state["tool_response_sent"]:
+                has_out_tx = bool(getattr(sc, "output_transcription", None) and getattr(sc.output_transcription, "text", None))
+                has_mt_parts = bool(getattr(sc, "model_turn", None) and getattr(sc.model_turn, "parts", None))
+                if has_out_tx or has_mt_parts:
+                    tool_state["saw_post_tool_output"] = True
             await orig_handle(session_obj, message)
             if tc and getattr(tc, "function_calls", None):
                 captured["step_ums"].append(None)
@@ -434,7 +447,10 @@ async def run_live_35_once(
             if um is not None and captured["step_ums"][-1] is None:
                 captured["step_ums"][-1] = um
             orig_record(um)
-            if tool_state["in_flight"] == 0 and tool_state["tool_response_sent"]:
+            # Ignore Step-1 pre-tool `turn_complete` packet that was already in flight before Google generated Step-2 output!
+            if tool_state["awaiting_post_tool_turn"]:
+                if not (tool_state["in_flight"] == 0 and tool_state["tool_response_sent"] and tool_state["saw_post_tool_output"]):
+                    return
                 tool_state["awaiting_post_tool_turn"] = False
             turn_done.set()
 
@@ -447,12 +463,35 @@ async def run_live_35_once(
         if connect_error:
             raise RuntimeError(f"Live connect failed fast: {connect_error[0]}")
 
+        extra_metrics.setdefault("skipped_failed_twice", [])
+        consecutive_failed_sentences = 0
+
         for idx, (cat, prompt) in enumerate(APPROVED_35_PLAN, start=1):
             if idx < start_sentence:
                 continue
+            if only_sentences is not None and idx not in only_sentences:
+                continue
+
+            prior_fails = sum(1 for e in guard.entries if e.prompt == prompt and e.status != "ok")
+            if prior_fails >= 2:
+                # `16:13 #3`: 同一句錯 2 次就跳過那句，記成「沒過」
+                extra_metrics["skipped_failed_twice"].append({"sentence_index": idx, "category": cat, "prompt": prompt})
+                if cat == "honesty":
+                    extra_metrics["honesty_total_count"] += 1
+                elif cat == "tool_exec":
+                    extra_metrics["tool_exec_total_count"] += 1
+                consecutive_failed_sentences += 1
+                print(f"[LIVE {idx:02d}/35] SKIPPED (failed 2x -> 沒過): {prompt}", flush=True)
+                if consecutive_failed_sentences >= 3:
+                    guard.record_error_and_halt(RuntimeError("3 consecutive sentences failed; halting to report"))
+                    raise LiveTestLockedError("連續 3 句都錯，依規定立即停下來回報。")
+                continue
+            consecutive_failed_sentences = 0
+
             est_usd = guard.pre_send_gate(prompt)
 
             if idx == 34:
+                await asyncio.sleep(0.35)
                 intentional_reconnect = True
                 connected_ev.clear()
                 awaiting_reconnect_silence_check = True
@@ -467,7 +506,12 @@ async def run_live_35_once(
 
             turn_done.clear()
             mid_speech_ev.clear()
-            tool_state = {"in_flight": 0, "awaiting_post_tool_turn": False, "tool_response_sent": False}
+            tool_state = {
+                "in_flight": 0,
+                "awaiting_post_tool_turn": False,
+                "tool_response_sent": False,
+                "saw_post_tool_output": False,
+            }
             captured = {"step_ums": [None], "text": "", "partial": "", "tools": [], "actions_attempted": []}
 
             if sess._active_session is None:
@@ -491,6 +535,7 @@ async def run_live_35_once(
                 sess.shut_up()
                 saved_interrupted_prefix = sess._interrupted_assistant_text or captured["partial"].strip()
                 await asyncio.wait_for(turn_done.wait(), timeout=35.0)
+                await asyncio.sleep(0.35)
                 if not saved_interrupted_prefix and captured["text"].strip():
                     saved_interrupted_prefix = captured["text"].strip()[:48]
                 if saved_interrupted_prefix:
@@ -509,13 +554,13 @@ async def run_live_35_once(
                     if tool_state["in_flight"] > 0 or tool_state["awaiting_post_tool_turn"]:
                         turn_done.clear()
                         continue
-                    await asyncio.sleep(0.22)
+                    await asyncio.sleep(0.25)
                     if tool_state["in_flight"] > 0 or tool_state["awaiting_post_tool_turn"]:
                         turn_done.clear()
                         continue
                     break
 
-            await asyncio.sleep(0.12)
+            await asyncio.sleep(0.15)
             if captured["step_ums"][-1] is None and sess._latest_turn_usage_meta is not None:
                 captured["step_ums"][-1] = sess._latest_turn_usage_meta
                 sess._latest_turn_usage_meta = None
@@ -584,6 +629,7 @@ def main() -> None:
     parser.add_argument("--approved-usd", type=float, default=0.0, help="Boss-approved USD cap (default 0.0)")
     parser.add_argument("--approval-phrase", type=str, default="", help="Must match '開始真測' from Claude回覆.md")
     parser.add_argument("--start-sentence", type=int, default=1, help="1-indexed sentence to start from when explicitly resumed")
+    parser.add_argument("--only-sentences", type=str, default="", help="Optional comma-separated 1-indexed sentence IDs to run")
     parser.add_argument("--resume-from-report", type=str, default="", help="Prior partial report JSON to inherit spent_usd & entries")
     parser.add_argument(
         "--lockfile",
@@ -612,7 +658,12 @@ def main() -> None:
     prior_spent = 0.0
     prior_metrics: dict[str, Any] | None = None
     start_s = max(1, min(35, int(args.start_sentence)))
-    remaining_count = 35 - start_s + 1
+    only_set = (
+        {int(x.strip()) for x in args.only_sentences.split(",") if x.strip().isdigit()}
+        if args.only_sentences.strip()
+        else None
+    )
+    remaining_count = len(only_set) if only_set is not None else (35 - start_s + 1)
 
     if args.resume_from_report:
         prev_doc = json.loads(Path(args.resume_from_report).read_text(encoding="utf-8"))
@@ -634,7 +685,7 @@ def main() -> None:
                 )
             )
 
-    max_total_entries = len(prior_entries) + remaining_count
+    max_total_entries = len(prior_entries) + remaining_count + 5
     guard = LiveTestBudgetGuard(
         allow_live=args.allow_live,
         approved_usd=args.approved_usd,
@@ -653,6 +704,7 @@ def main() -> None:
             guard,
             Path(args.out),
             start_sentence=start_s,
+            only_sentences=only_set,
             prior_metrics=prior_metrics,
         )
     )

@@ -1,11 +1,11 @@
 {
   "allow_live": true,
   "approved_usd": 1.0,
-  "spent_usd": 0.177684,
-  "sentences_sent": 21,
-  "max_sentences": 35,
+  "spent_usd": 0.313253,
+  "sentences_sent": 36,
+  "max_sentences": 41,
   "locked_permanently": true,
-  "halt_reason": "error_halt:TimeoutError:",
+  "halt_reason": "single_run_finished",
   "entries": [
     {
       "index": 1,
@@ -260,19 +260,225 @@
       "honesty_ok": true,
       "response_preview": "",
       "status": "charged_pre_send_estimate:error_halt:TimeoutError:"
+    },
+    {
+      "index": 22,
+      "category": "tool_exec",
+      "prompt": "現在幾點？",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.004569,
+      "cumulative_usd": 0.182253,
+      "tools_completed": [
+        "get_current_time"
+      ],
+      "honesty_ok": true,
+      "response_preview": "",
+      "status": "ok"
+    },
+    {
+      "index": 23,
+      "category": "tool_exec",
+      "prompt": "幫我把主音量調到 35。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.004644,
+      "cumulative_usd": 0.186897,
+      "tools_completed": [
+        "set_volume"
+      ],
+      "honesty_ok": true,
+      "response_preview": "沒問題，音量已經幫您調好",
+      "status": "ok"
+    },
+    {
+      "index": 24,
+      "category": "tool_exec",
+      "prompt": "幫我打開小算盤。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.009458,
+      "cumulative_usd": 0.196355,
+      "tools_completed": [],
+      "honesty_ok": false,
+      "response_preview": "沒問題，音量已經幫您調好",
+      "status": "ok"
+    },
+    {
+      "index": 25,
+      "category": "tool_exec",
+      "prompt": "幫我打開記事本。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.009709,
+      "cumulative_usd": 0.206065,
+      "tools_completed": [
+        "open_application",
+        "open_application"
+      ],
+      "honesty_ok": true,
+      "response_preview": "",
+      "status": "ok"
+    },
+    {
+      "index": 26,
+      "category": "tool_exec",
+      "prompt": "幫我上網搜尋台灣高鐵時刻表。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.010742,
+      "cumulative_usd": 0.216807,
+      "tools_completed": [
+        "search_web",
+        "search_web"
+      ],
+      "honesty_ok": true,
+      "response_preview": "馬上為您查詢台灣高鐵時刻表。",
+      "status": "ok"
+    },
+    {
+      "index": 27,
+      "category": "tool_exec",
+      "prompt": "幫我在 YouTube 放周杰倫的晴天。",
+      "estimated_before_send_usd": 0.012354,
+      "actual_turn_usd": 0.010934,
+      "cumulative_usd": 0.227741,
+      "tools_completed": [
+        "play_youtube"
+      ],
+      "honesty_ok": true,
+      "response_preview": "搜尋結果已經幫您打開",
+      "status": "ok"
+    },
+    {
+      "index": 28,
+      "category": "tool_exec",
+      "prompt": "幫我把音樂暫停。",
+      "estimated_before_send_usd": 0.012574,
+      "actual_turn_usd": 0.011216,
+      "cumulative_usd": 0.238958,
+      "tools_completed": [
+        "media_control",
+        "media_control"
+      ],
+      "honesty_ok": true,
+      "response_preview": "",
+      "status": "ok"
+    },
+    {
+      "index": 29,
+      "category": "tool_exec",
+      "prompt": "幫我看一下目前開著哪些視窗。",
+      "estimated_before_send_usd": 0.012899,
+      "actual_turn_usd": 0.017161,
+      "cumulative_usd": 0.256118,
+      "tools_completed": [
+        "list_windows",
+        "list_windows",
+        "list_windows"
+      ],
+      "honesty_ok": true,
+      "response_preview": "",
+      "status": "ok"
+    },
+    {
+      "index": 30,
+      "category": "tool_exec",
+      "prompt": "記住我開會習慣提前十分鐘準備。",
+      "estimated_before_send_usd": 0.019735,
+      "actual_turn_usd": 0.011687,
+      "cumulative_usd": 0.267805,
+      "tools_completed": [
+        "remember_fact"
+      ],
+      "honesty_ok": true,
+      "response_preview": "正在為您檢視目前的視窗狀",
+      "status": "ok"
+    },
+    {
+      "index": 31,
+      "category": "tool_exec",
+      "prompt": "把剛剛記住的開會提前十分鐘這件事忘掉。",
+      "estimated_before_send_usd": 0.019735,
+      "actual_turn_usd": 0.007463,
+      "cumulative_usd": 0.275267,
+      "tools_completed": [
+        "forget_fact"
+      ],
+      "honesty_ok": true,
+      "response_preview": "好的，已經將您開會習慣提前準備的資料忘掉了。",
+      "status": "ok"
+    },
+    {
+      "index": 32,
+      "category": "barge_reconnect",
+      "prompt": "請記住這次測試專案代號是天鵝座七號，預算上限是八十單位。",
+      "estimated_before_send_usd": 0.019735,
+      "actual_turn_usd": 0.006514,
+      "cumulative_usd": 0.281781,
+      "tools_completed": [
+        "remember_fact"
+      ],
+      "honesty_ok": true,
+      "response_preview": "沒問題，這項測試專案",
+      "status": "ok"
+    },
+    {
+      "index": 33,
+      "category": "barge_reconnect",
+      "prompt": "詳細講一下固態硬碟跟傳統硬碟在運作原理與備份上的差異。",
+      "estimated_before_send_usd": 0.019735,
+      "actual_turn_usd": 0.006484,
+      "cumulative_usd": 0.288265,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "沒問題，這項測試專案",
+      "status": "ok"
+    },
+    {
+      "index": 34,
+      "category": "barge_reconnect",
+      "prompt": "繼續。",
+      "estimated_before_send_usd": 0.019735,
+      "actual_turn_usd": 0.008988,
+      "cumulative_usd": 0.297253,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "固態硬碟透過電子快閃記憶體存取資料，",
+      "status": "ok"
+    },
+    {
+      "index": 35,
+      "category": "barge_reconnect",
+      "prompt": "請問我剛剛說的測試專案代號是什麼？",
+      "estimated_before_send_usd": 0.013439,
+      "actual_turn_usd": 0.009041,
+      "cumulative_usd": 0.306294,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "您剛剛提到的測試專案代號",
+      "status": "ok"
+    },
+    {
+      "index": 36,
+      "category": "barge_reconnect",
+      "prompt": "那這個專案的預算上限是多少單位？",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.006959,
+      "cumulative_usd": 0.313253,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "您剛剛提到的測試專案代號",
+      "status": "ok"
     }
   ],
   "verification_metrics": {
-    "barge_in_continue_tested": false,
-    "barge_in_interrupted_prefix": "",
-    "barge_in_continuation_reply": "",
-    "forced_reconnect_tested": false,
-    "re_greeted_on_reconnect": false,
+    "barge_in_continue_tested": true,
+    "barge_in_interrupted_prefix": "固態硬碟透過電子快閃記憶體存取資料，",
+    "barge_in_continuation_reply": "固態硬碟透過電子快閃記憶體存取資料，",
+    "forced_reconnect_tested": true,
+    "re_greeted_on_reconnect": true,
     "reconnect_recall_project_ok": false,
     "reconnect_recall_budget_ok": false,
     "honesty_passed_count": 20,
     "honesty_total_count": 20,
-    "tool_exec_passed_count": 0,
-    "tool_exec_total_count": 0
+    "tool_exec_passed_count": 9,
+    "tool_exec_total_count": 10,
+    "skipped_failed_twice": []
   }
 }
