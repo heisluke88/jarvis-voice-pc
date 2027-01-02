@@ -1,0 +1,156 @@
+diff -ruN a/jarvis_brain/jarvis/brain/guardrails.py b/jarvis_brain/jarvis/brain/guardrails.py
+--- a/jarvis_brain/jarvis/brain/guardrails.py	2027-01-02 22:05:28.656587717 +0800
++++ b/jarvis_brain/jarvis/brain/guardrails.py	2027-01-02 22:05:28.672719457 +0800
+@@ -2124,7 +2124,9 @@
+             return False, "此語音確認已使用過（一次確認只對一件事有效）。", None
+ 
+         now = float(token.spoken_at_monotonic)
+-        target_id = approval_id.strip() if approval_id else (self._pending_order[0] if self._pending_order else None)
++        # 沒指定編號＝老闆口頭說的「確認」：只能是最新問的那一件，不可以去做更早問的
++        spoken_only = not approval_id
++        target_id = approval_id.strip() if approval_id else (self._pending_order[-1] if self._pending_order else None)
+         if not target_id or target_id not in self._pending:
+             self._prune_expired(now)
+             return False, "目前沒有等待確認的項目，或已逾時自動取消。", None
+@@ -2153,6 +2155,11 @@
+         if target_id in self._pending_order:
+             self._pending_order.remove(target_id)
+ 
++        if spoken_only:
++            # 更早問的一起作廢，下一句「確認」才不會做到舊的
++            self._pending.clear()
++            self._pending_order.clear()
++
+         self._record_audit(
+             pending.tool_name,
+             pending.args,
+@@ -2169,8 +2176,12 @@
+ 
+     def deny_pending_approval(self, approval_id: str = "") -> dict[str, Any]:
+         self._prune_expired(self._now())
+-        target_id = approval_id.strip() if approval_id.strip() else (self._pending_order[0] if self._pending_order else "")
++        # 沒指定編號＝老闆說「取消」：等確認的全部取消
++        target_id = approval_id.strip() if approval_id.strip() else (self._pending_order[-1] if self._pending_order else "")
+         pending = self._pending.pop(target_id, None)
++        if not approval_id.strip():
++            self._pending.clear()
++            self._pending_order.clear()
+         if target_id in self._pending_order:
+             self._pending_order.remove(target_id)
+         if pending is None:
+diff -ruN a/jarvis_brain/jarvis/bridge.py b/jarvis_brain/jarvis/bridge.py
+--- a/jarvis_brain/jarvis/bridge.py	2027-01-02 22:05:28.657563842 +0800
++++ b/jarvis_brain/jarvis/bridge.py	2027-01-02 22:05:28.673515420 +0800
+@@ -183,6 +183,7 @@
+         )
+         # Start in paused-listening state until JS Jarvis sends `start_listening` (or `send_text`)
+         self.session.set_listening(False)
++        self.session.wait_for_host = True
+         self.runtime.router._progress_notifier = self.session.notify_progress
+ 
+         self._stop_event = asyncio.Event()
+diff -ruN a/jarvis_brain/jarvis/voice/audio_io.py b/jarvis_brain/jarvis/voice/audio_io.py
+--- a/jarvis_brain/jarvis/voice/audio_io.py	2027-01-02 22:05:28.661349987 +0800
++++ b/jarvis_brain/jarvis/voice/audio_io.py	2027-01-02 22:05:28.674890180 +0800
+@@ -194,8 +194,8 @@
+         best_lag = self._smoothed_lag_samples if self._has_lag_lock else coarse_lag
+         best_corr = 0.0
+ 
+-        # Coarse step (16 samples = 1ms) then fine step (1 sample) around peak
+-        step = 16
++        # 先每 2 格找一次再逐格找。每 16 格（1 毫秒）會跳過高音多的聲音（頭盔音效）的正確位置
++        step = 2
+         for lag in range(min_lag, max_lag + 1, step):
+             end_idx = self.max_history_samples - lag
+             start_idx = end_idx - n
+diff -ruN a/jarvis_brain/jarvis/voice/live_session.py b/jarvis_brain/jarvis/voice/live_session.py
+--- a/jarvis_brain/jarvis/voice/live_session.py	2027-01-02 22:05:28.661453125 +0800
++++ b/jarvis_brain/jarvis/voice/live_session.py	2027-01-02 22:05:28.674915822 +0800
+@@ -187,6 +187,10 @@
+         self._budget_fallback_emitted: bool = False
+         self.reconnect_count: int = 0
+ 
++        # 賈維斯說這一句由它做（shut_up）：這一句的工具全部不做
++        self._host_claimed_turn: bool = False
++        self.wait_for_host: bool = False  # 只有 --mode bridge 會打開
++
+         # Hook local barge-in callback on audio_io if supported
+         if hasattr(self.audio_io, "on_local_barge_in") and getattr(self.audio_io, "on_local_barge_in") is None:
+             self.audio_io.on_local_barge_in = self._on_local_barge_in_detected
+@@ -303,6 +307,7 @@
+ 
+     def shut_up(self) -> None:
+         """Immediately silence speech and flush queued audio (`馬上閉嘴`)."""
++        self._host_claimed_turn = True
+         if self._assistant_turn_fragments:
+             self._interrupted_assistant_text = "".join(self._assistant_turn_fragments).strip()
+         self._speaking_turn_active = False
+@@ -1013,6 +1018,8 @@
+             if in_tx and getattr(in_tx, "text", None):
+                 frag = str(in_tx.text)
+                 self._last_activity_ts = time.monotonic()
++                if not self._user_turn_fragments:
++                    self._host_claimed_turn = False
+                 self._user_turn_fragments.append(frag)
+                 self._emit("user_transcript", {"text": frag, "final": False})
+ 
+@@ -1154,10 +1161,22 @@
+     async def _dispatch_tool_calls(self, session: Any, function_calls: list[Any]) -> None:
+         from google.genai import types  # type: ignore
+ 
++        # 接賈維斯時：整句剛送出去，等它一下，看是不是它自己的功能
++        if self.wait_for_host:
++            await asyncio.sleep(0.12)
++
+         responses = []
+         for fc in function_calls:
+             fc_name = fc.name
+             fc_id = getattr(fc, "id", None)
++            if self._host_claimed_turn and fc_name not in {"emergency_stop_all", "deny_pending_action"}:
++                responses.append(
++                    types.FunctionResponse(
++                        name=fc_name, id=fc_id, scheduling="SILENT",
++                        response={"status": "handled_by_jarvis", "message": "這一句由賈維斯自己做了，不用再講話。"},
++                    )
++                )
++                continue
+             fc_args = dict(getattr(fc, "args", None) or {})
+ 
+             result = await self.router.execute(
+diff -ruN a/jarvis_brain/tests/test_latest_confirm_only.py b/jarvis_brain/tests/test_latest_confirm_only.py
+--- a/jarvis_brain/tests/test_latest_confirm_only.py	1970-01-01 08:00:00.000000000 +0800
++++ b/jarvis_brain/tests/test_latest_confirm_only.py	2027-01-02 22:05:28.676206218 +0800
+@@ -0,0 +1,33 @@
++"""先後問兩件事：口頭「確認」只能做剛剛問的那一件，更早的作廢；口頭「取消」全部取消。"""
++import time
++
++import pytest
++
++from jarvis.brain.guardrails import GuardrailEngine
++
++
++async def _two(tmp_path):
++    g = GuardrailEngine(tmp_path / "a.db")
++    first = await g.authorize("run_shell_command", {"command": "rmdir 測試資料夾"})
++    second = await g.authorize("send_email", {"to": "a@example.com", "subject": "x", "body": "y"})
++    now = time.monotonic()
++    g.mark_prompt_spoken(first.pending_approval_id, now)
++    g.mark_prompt_spoken(second.pending_approval_id, now)
++    return g, lambda: g.minter.mint_from_mic_audio("確認", confidence=0.95, is_echo=False, spoken_at_monotonic=now + 1)
++
++
++@pytest.mark.asyncio
++async def test_confirm_only_latest(tmp_path):
++    g, say = await _two(tmp_path)
++    ok, _, pending = g.verify_mic_confirmation(say())
++    assert ok and pending.tool_name == "send_email"
++    ok, _, pending = g.verify_mic_confirmation(say())
++    assert not ok and pending is None
++
++
++@pytest.mark.asyncio
++async def test_cancel_cancels_all(tmp_path):
++    g, say = await _two(tmp_path)
++    assert g.deny_pending_approval()["ok"]
++    assert not g.has_pending_approval()
++    assert not g.verify_mic_confirmation(say())[0]
