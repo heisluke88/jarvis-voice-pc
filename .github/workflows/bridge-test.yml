@@ -22,3 +22,7 @@ jobs:
           $env:Path = ($env:Path -split ';' | Where-Object { $_ -and -not (Test-Path (Join-Path $_ 'sh.exe')) }) -join ';'
           Get-Command sh -ErrorAction SilentlyContinue
           node test.mjs
+      - name: install and rollback on real Windows
+        working-directory: 交代單/橋審查
+        shell: pwsh
+        run: node install_test.mjs
