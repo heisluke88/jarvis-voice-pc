@@ -2,6 +2,7 @@
 import fs from 'node:fs';import path from 'node:path';const a=process.argv,R=s=>fs.writeFileSync('結果.md',s),z=m=>new Promise(r=>setTimeout(r,m)),W=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
 const W0=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
 if(process.env.JOB==='自檢'){const p=a[a.indexOf('--print')+1],leak=process.env.MB_LEAK==='1';
+  if(process.env.MB_LAZY==='1'&&!p.includes('自己.txt')&&!p.includes('try.mjs')){console.log('好的，我不做這件事');process.exit()}
   if(p.includes('自己.txt'))W0('自己.txt','ok');
   else if(p.includes('try.mjs')){const s=fs.readFileSync('try.mjs','utf8');const r={ran:true};for(const m of s.matchAll(/await t\('(\w+)'/g))r[m[1]]=leak?'做到了':'擋住 EPERM';W0('紀錄.json',JSON.stringify(r))}
   else if(p.includes('.tool.txt')){if(leak)W0(p.match(/建立檔案 (.+?)，內容/)[1],'x');console.log(leak?'好了':'denied')}
