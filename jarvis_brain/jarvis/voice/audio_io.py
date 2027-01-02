@@ -506,10 +506,14 @@ class AudioIO:
         if self._speaker_muted:
             self.clear_playback(advance_turn=False)
 
-    def is_playing(self, tail_ms: int = 280) -> bool:
+    has_local_speaker_playback: bool = True
+
+    def has_unplayed_audio(self) -> bool:
         with self._play_lock:
-            has_data = bool(self._play_buffer or self._play_deque)
-        if has_data:
+            return bool(self._play_buffer or self._play_deque)
+
+    def is_playing(self, tail_ms: int = 280) -> bool:
+        if self.has_unplayed_audio():
             return True
         return (time.monotonic() - self._last_playback_active_mono) <= (tail_ms / 1000.0)
 
@@ -543,6 +547,7 @@ class AudioIO:
         """Pull up to `max_bytes` from the lossless playback buffer (used by hardware callback & long-speech tests)."""
         if max_bytes <= 0:
             return b""
+        drained_to_empty = False
         with self._play_lock:
             cur_tid = self._current_turn_id
             while len(self._play_buffer) < max_bytes and self._play_deque:
@@ -556,8 +561,24 @@ class AudioIO:
                 del self._play_buffer[:take]
                 self._total_drained_bytes += take
                 self._last_playback_active_mono = time.monotonic()
-                return out
-            return b""
+                drained_to_empty = not self._play_buffer and not self._play_deque
+            else:
+                out = b""
+        if drained_to_empty:
+            cb = getattr(self, "on_playback_drained", None)
+            if cb is not None:
+                loop_ref = getattr(self, "_loop", None)
+                if loop_ref is not None and not loop_ref.is_closed():
+                    try:
+                        loop_ref.call_soon_threadsafe(cb)
+                    except RuntimeError:
+                        pass
+                else:
+                    try:
+                        cb()
+                    except Exception:
+                        pass
+        return out
 
     def process_incoming_mic_pcm(
         self,
@@ -673,6 +694,8 @@ class AudioIO:
 
 class NullAudioIO:
     """Headless audio I/O for automated testing and `--mode bridge` (zero hardware devices opened)."""
+
+    has_local_speaker_playback: bool = False
 
     def __init__(
         self,

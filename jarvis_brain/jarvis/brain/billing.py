@@ -1,15 +1,17 @@
-"""Local usage & monthly budget ledger for Archi 1.6 (Section 七、費用).
+"""Local usage & monthly budget ledger for Archi 1.6 (Section 七、費用 & Claude回覆 A3).
 
 - Tracks token counts, audio seconds, and estimated USD cost for every session/turn.
 - Configurable monthly cap (default US$35.00).
 - Emits warning at >= 80% of monthly cap.
-- Blocks new Google connections and notifies external host (`fallback_required`) at >= 100%.
+- Pre-checks estimated next-turn cost before crossing the cap ("快到上限前先看估計金額，不要等超過才知道"),
+  and immediately halts active connections + notifies external host (`fallback_required`) ONCE at cap.
 - Supports merging external spend (e.g. from JS Jarvis) into a unified monthly cap.
 """
 
 from __future__ import annotations
 
 import sqlite3
+import statistics
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -50,7 +52,7 @@ class UsageSnapshot:
 
 
 class UsageLedger:
-    """SQLite-backed monthly API cost tracker and circuit breaker."""
+    """SQLite-backed monthly API cost tracker and hard circuit breaker."""
 
     def __init__(
         self,
@@ -62,6 +64,7 @@ class UsageLedger:
         self.monthly_limit_usd = max(0.01, float(monthly_limit_usd))
         self._warned_months: set[str] = set()
         self._external_monthly_usd: float = 0.0
+        self._recent_normal_turn_costs: list[float] = []
         self._init_db()
 
     def _connect(self) -> sqlite3.Connection:
@@ -106,7 +109,13 @@ class UsageLedger:
         audio_in_tokens: int = 0,
         text_out_tokens: int = 0,
         audio_out_tokens: int = 0,
+        audio_in_seconds_fallback: float = 0.0,
+        audio_out_seconds_fallback: float = 0.0,
     ) -> float:
+        if audio_in_tokens <= 0 and audio_in_seconds_fallback > 0:
+            audio_in_tokens = int(round(audio_in_seconds_fallback * AUDIO_TOKENS_PER_SECOND))
+        if audio_out_tokens <= 0 and audio_out_seconds_fallback > 0:
+            audio_out_tokens = int(round(audio_out_seconds_fallback * AUDIO_TOKENS_PER_SECOND))
         return (
             text_in_tokens * RATE_TEXT_IN_PER_M
             + audio_in_tokens * RATE_AUDIO_IN_PER_M
@@ -124,8 +133,32 @@ class UsageLedger:
         local_sum = float(row["total"]) if row else 0.0
         return local_sum + self._external_monthly_usd
 
-    def is_budget_exceeded(self, month_key: str | None = None) -> bool:
-        return self.get_monthly_spent_usd(month_key) >= self.monthly_limit_usd
+    def remaining_budget_usd(self, month_key: str | None = None) -> float:
+        return max(0.0, self.monthly_limit_usd - self.get_monthly_spent_usd(month_key))
+
+    def estimate_next_turn_usd(self, additional_known_usd: float = 0.0) -> float:
+        """Estimate the upcoming turn's cost so we stop BEFORE exceeding the cap when near 100%."""
+        if self._recent_normal_turn_costs:
+            typical = float(statistics.median(self._recent_normal_turn_costs[-10:]))
+        else:
+            # Typical 1-turn Gemini Live voice exchange (~2k prompt + ~200 audio out tokens ≈ $0.004)
+            typical = min(0.005, self.monthly_limit_usd * 0.02)
+        return max(typical, float(additional_known_usd))
+
+    def is_budget_exceeded(
+        self,
+        month_key: str | None = None,
+        *,
+        projected_extra_usd: float = 0.0,
+        precheck_next_turn: bool = False,
+    ) -> bool:
+        spent = self.get_monthly_spent_usd(month_key)
+        if spent >= self.monthly_limit_usd:
+            return True
+        extra = float(projected_extra_usd)
+        if precheck_next_turn:
+            extra = max(extra, self.estimate_next_turn_usd())
+        return (spent + extra) >= self.monthly_limit_usd
 
     def record_usage(
         self,
@@ -151,6 +184,12 @@ class UsageLedger:
             text_out_tokens=text_out_tokens,
             audio_out_tokens=audio_out_tokens,
         )
+        # Track typical conversational turn sizes (ignore synthetic multi-dollar test jumps >15% of cap)
+        if 0.0 < turn_usd <= (0.15 * self.monthly_limit_usd):
+            self._recent_normal_turn_costs.append(turn_usd)
+            if len(self._recent_normal_turn_costs) > 30:
+                self._recent_normal_turn_costs = self._recent_normal_turn_costs[-30:]
+
         mk = month_key or self.current_month_key()
         now_iso = datetime.now(timezone.utc).isoformat()
 
@@ -177,7 +216,11 @@ class UsageLedger:
 
         monthly_total = self.get_monthly_spent_usd(mk)
         ratio = monthly_total / self.monthly_limit_usd
-        limit_reached = monthly_total >= self.monthly_limit_usd
+        # Trigger limit_reached either if we hit 100%, OR if remaining budget can't cover one more typical turn
+        next_est = self.estimate_next_turn_usd() if self._recent_normal_turn_costs else 0.0
+        limit_reached = (monthly_total >= self.monthly_limit_usd) or (
+            next_est > 0.0 and (monthly_total + next_est) >= self.monthly_limit_usd
+        )
         warn_80 = False
         if ratio >= 0.80 and mk not in self._warned_months:
             self._warned_months.add(mk)

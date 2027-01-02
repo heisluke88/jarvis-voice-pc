@@ -427,10 +427,11 @@ class MemoryStore:
         recent_turns_limit: int = 20,
         retention_days: int = 7,
         redact_for_google: bool = True,
+        privacy_vault: PrivacyRedactor | None = None,
     ) -> str:
-        """Build a PII-redacted context summary (permanent memories + 7-day dialogue highlights)."""
+        """Build a PII-redacted context summary (permanent memories + 7-day past dialogue archive)."""
         redactor = (
-            PrivacyRedactor(sensitive_file=self.sensitive_names_file)
+            (privacy_vault or PrivacyRedactor(sensitive_file=self.sensitive_names_file))
             if redact_for_google
             else None
         )
@@ -444,24 +445,27 @@ class MemoryStore:
         lines: list[str] = []
 
         if memories:
-            lines.append("【永久記住的事項與偏好（越上面越新；若新舊不同一律以最新為準）】")
+            lines.append("【以前的長期記憶設定（僅供回答背景問題參考，越上面越新；若新舊不同一律以最新為準）】")
             for m in memories:
                 ts_short = m.updated_at[:16].replace("T", " ")
                 lines.append(
-                    f"- [{ts_short}] {_clean(m.key)}：{_clean(m.content)}"
+                    f"- [舊設定 {ts_short}] {_clean(m.key)}：{_clean(m.content)}"
                 )
 
         if recent_turns:
-            lines.append(f"\n【最近 {retention_days} 天內對話重點紀錄（供接續上下文，嚴禁編造未出現的內容）】")
+            lines.append(
+                f"\n【過去 {retention_days} 天的歷史對話封存（注意：以下全部是『以前發生過的舊對話』，"
+                "絕對不是現在剛做完的動作！除非使用者主動問起以前聊過的事，否則不要主動複述舊動作，更不准把舊紀錄當成剛完成的事回報）】"
+            )
             for t in recent_turns:
                 spk = "使用者" if t["role"] == "user" else "賈維斯"
                 ts_short = str(t.get("created_at", ""))[:16].replace("T", " ")
-                lines.append(f"- [{ts_short}] {spk}：{_clean(t['content'])}")
+                lines.append(f"- [歷史紀錄 {ts_short}] {spk}：{_clean(t['content'])}")
 
         if habits:
-            lines.append("\n【常用操作習慣】")
+            lines.append("\n【歷史常用操作統計（僅供參考，非本次已執行動作）】")
             for h in habits:
                 cnt = h.get("total_count", h.get("count", 1))
-                lines.append(f"- {h['action_type']} -> {_clean(str(h['target']))}（{cnt} 次）")
+                lines.append(f"- {h['action_type']} -> {_clean(str(h['target']))}（累計 {cnt} 次）")
 
         return "\n".join(lines) if lines else "（目前尚無歷史記憶或最近 7 天對話紀錄。）"

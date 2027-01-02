@@ -1,16 +1,19 @@
 """Gemini Live API (`gemini-live-1`) bidirectional voice session orchestrator for Archi 1.6.
 
-Key v1.6 capabilities:
-- Seamless auto-reconnect before/on ~10-minute `GoAway` or transient WebSocket drop using
-  `SessionResumptionConfig` + `ContextWindowCompressionConfig` + PII-redacted 7-day memory fallback,
-  with ZERO re-greeting on reconnect.
-- Plain-Chinese error classification (network down / quota exhausted / $35 monthly cap / invalid API key)
-  emitting `fallback_required` immediately without infinite retries.
-- Instant barge-in (`< 0.5s`): flushes audio queue and advances `turn_id` while letting running background
-  tasks continue; `"停"` / `"全部停下來"` halts actions; `"繼續"` resumes interrupted speech from breakpoint.
-- Strict microphone-only whole-utterance `"確認"` verification (rejects text input, speaker echo, AI self-reply,
-  negative phrases like `"不要確認"` / `"確認一下是什麼"`, premature speech before prompt ends, and >30s expiry).
-- Full turn usage accounting (`UsageLedger`) even when output is muted (`只出字不出聲`), plus topic notifications.
+Key v1.6 capabilities (updated for Round 2 structural verification):
+- Seamless auto-reconnect on normal ~10-minute `GoAway` / session expiry (`>= 10s` uptime), while `< 10s`
+  premature drops count as connection failures with increasing backoff and halt after 3 consecutive failures
+  emitting `fallback_required` ONCE (A2).
+- Hard monthly budget enforcement (`UsageLedger`): pre-turn estimated cost check before sending/crossing cap,
+  and immediate mid-connection disconnect + single `fallback_required` emission upon reaching cap (A3).
+- Strict `prompt_playback_done` gating for red-line confirmations: standalone local speaker mode waits until
+  `PyAudioIO` drains all queued audio bytes; Bridge / `NullAudioIO` mode strictly requires `prompt_playback_done`
+  before starting the 30s mic window, auto-cancelling after 60s if never received (A4).
+- Bidirectional local `PrivacyVault` scrubbing on user inputs, background context, AND all tool outputs
+  (window titles, clipboard, directory filenames, emails, calendar) before sending to Google, while restoring
+  placeholders locally before executing OS tools (A6).
+- Instant barge-in (`< 0.5s`), `"停"` emergency stop (without blocking subsequent new commands, B2),
+  `"繼續"` resumption, and honest tool-backed completion reporting (A5).
 """
 
 from __future__ import annotations
@@ -25,7 +28,7 @@ from jarvis.brain.billing import UsageLedger
 from jarvis.brain.guardrails import is_valid_confirm_utterance
 from jarvis.brain.memory import MemoryStore
 from jarvis.brain.persona import build_jarvis_system_prompt
-from jarvis.brain.privacy import redact_for_google
+from jarvis.brain.privacy import DEFAULT_VAULT, PrivacyVault, redact_for_google
 from jarvis.brain.router import BackgroundTask, TaskRouter
 from jarvis.config import DEFAULT_VOICE, JarvisConfig, normalize_voice_name
 from jarvis.services.registry import build_jarvis_tool_declarations
@@ -48,6 +51,11 @@ _TOPIC_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ("智慧家庭", ("燈", "冷氣", "空調", "家電", "客廳", "臥室")),
     ("系統與電腦設定", ("系統", "cpu", "記憶體", "電腦", "網路", "狀態")),
 ]
+
+# Minimum connection duration (seconds) to consider a session healthy rather than a premature drop (A2)
+MIN_HEALTHY_CONNECTION_SECONDS = 10.0
+# Increasing backoff delays (seconds) for premature (<10s) drops or transient connect errors (3rd failure halts)
+PREMATURE_DROP_BACKOFF_SECONDS = (0.45, 1.05)
 
 
 def classify_live_error(exc: BaseException) -> tuple[str, str, bool]:
@@ -90,7 +98,6 @@ def classify_live_error(exc: BaseException) -> tuple[str, str, bool]:
             "網路連線中斷，無法連上 Google 語音伺服器，目前已停止重試並請改用備用大腦。",
             False,
         )
-    # WebSocket transient close / 1006 / 1011 / GoAway / deadline -> retryable reconnect
     return (
         "transient_disconnect",
         "Google 語音連線暫時中斷，正在自動接回。",
@@ -119,6 +126,7 @@ class JarvisLiveSession:
         audio_io: Any,
         *,
         billing: UsageLedger | None = None,
+        privacy_vault: PrivacyVault | None = None,
         genai_client: Any | None = None,
         on_transcript: Callable[[str, str], None] | None = None,
         on_event: EventCallback | None = None,
@@ -132,6 +140,7 @@ class JarvisLiveSession:
             config.data_dir / "jarvis_usage.db",
             monthly_limit_usd=config.monthly_budget_usd,
         )
+        self.privacy_vault = privacy_vault or DEFAULT_VAULT
         self._client = genai_client
         self._use_console_stdout = bool(use_console_stdout)
         self._on_transcript = on_transcript or self._default_print_transcript
@@ -151,6 +160,9 @@ class JarvisLiveSession:
         self._speaking_turn_active: bool = False
         self._interrupted_assistant_text: str = ""
         self._awaiting_prompt_approval_id: str | None = None
+        self._waiting_local_drain_approval_id: str | None = None
+        self._turn_enqueued_audio_bytes: int = 0
+        self._latest_turn_usage_meta: Any | None = None
 
         # Mic-only confirmation provenance tracking
         self._recent_mic_non_echo_frames: int = 0
@@ -165,16 +177,25 @@ class JarvisLiveSession:
         self._turn_text_in_chars: int = 0
         self._turn_text_out_chars: int = 0
 
-        # Reconnect control
+        # Reconnect & hard budget circuit-breaker control (A2, A3)
         self._force_reconnect_event = asyncio.Event()
+        self._saw_go_away: bool = False
+        self._budget_stop_event = asyncio.Event()
+        self._budget_fallback_emitted: bool = False
         self.reconnect_count: int = 0
 
         # Hook local barge-in callback on audio_io if supported
         if hasattr(self.audio_io, "on_local_barge_in") and getattr(self.audio_io, "on_local_barge_in") is None:
             self.audio_io.on_local_barge_in = self._on_local_barge_in_detected
 
-        # Hook router action observer to forward action & awaiting_confirmation events
+        # Hook local speaker playback drain callback for standalone PyAudioIO mode (A4)
+        if getattr(self.audio_io, "has_local_speaker_playback", False):
+            self.audio_io.on_playback_drained = self._on_local_speaker_drained
+
+        # Hook router action observer & share privacy vault so tool args unmask locally
         self.router.set_action_observer(self._on_router_action_event)
+        if hasattr(self.router, "privacy_vault"):
+            self.router.privacy_vault = self.privacy_vault
 
     def _log_info(self, msg: str) -> None:
         if self._use_console_stdout:
@@ -187,11 +208,41 @@ class JarvisLiveSession:
             except Exception:
                 pass
 
+    def _emit_budget_exceeded_once(self, spent: float | None = None, extra_fields: dict[str, Any] | None = None) -> None:
+        """Halt session immediately and emit `fallback_required` AT MOST ONCE (A3)."""
+        self._budget_stop_event.set()
+        if self._budget_fallback_emitted:
+            return
+        self._budget_fallback_emitted = True
+        actual_spent = self.billing.get_monthly_spent_usd() if spent is None else spent
+        limit = self.billing.monthly_limit_usd
+        msg = (
+            f"本月語音費用已達或即將超過上限（已使用 {actual_spent:.2f} 美元／上限 {limit:.2f} 美元），"
+            "已立即中斷連線並切換至備用大腦。"
+        )
+        self._log_info(f"\n[費用上限] {msg}")
+        payload: dict[str, Any] = {
+            "reason_code": "budget_exceeded",
+            "message": msg,
+            "monthly_spent_usd": round(actual_spent, 4),
+            "monthly_limit_usd": round(limit, 2),
+        }
+        if extra_fields:
+            payload.update(extra_fields)
+        self._emit("fallback_required", payload)
+
     def _default_print_transcript(self, speaker: str, text: str) -> None:
         if not self._use_console_stdout:
             return
         label = "你" if speaker == "user" else self.config.assistant_name
         print(f"[{label}] {text}", flush=True)
+
+    def _on_local_speaker_drained(self) -> None:
+        """Called in standalone PyAudioIO mode ONLY when the speaker playback buffer drains to 0 bytes (A4)."""
+        if self._waiting_local_drain_approval_id and not self._speaking_turn_active:
+            apr_id = self._waiting_local_drain_approval_id
+            self._waiting_local_drain_approval_id = None
+            self.router.guardrails.mark_prompt_spoken(apr_id)
 
     def _on_router_action_event(self, payload: dict[str, Any]) -> None:
         phase = payload.get("phase")
@@ -199,6 +250,7 @@ class JarvisLiveSession:
             res = payload.get("result") or {}
             apr_id = res.get("approval_id")
             self._awaiting_prompt_approval_id = apr_id
+            self._waiting_local_drain_approval_id = None
             self._emit(
                 "awaiting_confirmation",
                 {
@@ -207,6 +259,7 @@ class JarvisLiveSession:
                     "args": payload.get("args"),
                     "reason": res.get("reason", ""),
                     "expires_in_seconds": res.get("expires_in_seconds", self.config.confirm_timeout_seconds),
+                    "requires_prompt_playback_done": not getattr(self.audio_io, "has_local_speaker_playback", False),
                 },
             )
         self._emit("action", payload)
@@ -244,7 +297,8 @@ class JarvisLiveSession:
         self._emit("interrupted", {"turn_id": tid, "reason": "shut_up"})
 
     def force_reconnect(self) -> None:
-        """Trigger an immediate session disconnect + auto-reconnect cycle (used by reconnect tests & voice changes)."""
+        """Trigger an immediate intentional session disconnect + auto-reconnect cycle."""
+        self._saw_go_away = True
         self._force_reconnect_event.set()
 
     def update_voice_config(
@@ -264,7 +318,6 @@ class JarvisLiveSession:
             user_title=user_title,
         )
         if reconnect_if_active and self._active_session is not None:
-            # Voice changes in Gemini Live take effect on reconnect; preserve resumption/memory without re-greeting
             self.force_reconnect()
         return applied
 
@@ -297,6 +350,7 @@ class JarvisLiveSession:
                 self.config,
                 self.memory,
                 extra_context=self._background_context,
+                privacy_vault=self.privacy_vault,
             ),
             "tools": build_jarvis_tool_declarations(),
             "speech_config": {
@@ -337,7 +391,6 @@ class JarvisLiveSession:
         if not clean:
             return False
 
-        # Text input explicitly clears mic confirmation provenance so text '確認' is NEVER accepted!
         self._last_input_was_text = True
         self._recent_mic_non_echo_frames = 0
 
@@ -352,14 +405,22 @@ class JarvisLiveSession:
             )
             return False
 
-        # Instant voice/text brake check ("停" / "全部停下來")
         if _STOP_ALL_UTTERANCE_RE.match(clean):
             self.shut_up()
             res = self.router.emergency_stop_all()
             self._emit("action", {"phase": "completed", "tool": "emergency_stop_all", "result": res})
             return True
 
-        safe_text = redact_for_google(clean, self.config.sensitive_names_path)
+        # New explicit user instruction clears any prior emergency-stop latch (B2)
+        self.router.reset_emergency_stop()
+
+        # Pre-check estimated turn budget BEFORE sending to Google (A3)
+        est_in_usd = self.billing.estimate_usd(text_in_tokens=max(200, len(clean) * 2))
+        if self.billing.is_budget_exceeded(projected_extra_usd=est_in_usd, precheck_next_turn=True):
+            self._emit_budget_exceeded_once()
+            return False
+
+        safe_text = redact_for_google(clean, self.config.sensitive_names_path, vault=self.privacy_vault)
         self.memory.log_turn("user", clean)
         self._update_topic(clean)
         self._turn_text_in_chars += len(safe_text)
@@ -370,7 +431,11 @@ class JarvisLiveSession:
 
         self._emit("thinking", {"active": True})
         if _CONTINUE_UTTERANCE_RE.match(clean) and self._interrupted_assistant_text:
-            snippet = redact_for_google(self._interrupted_assistant_text[-160:], self.config.sensitive_names_path)
+            snippet = redact_for_google(
+                self._interrupted_assistant_text[-160:],
+                self.config.sensitive_names_path,
+                vault=self.privacy_vault,
+            )
             prompt = (
                 f"使用者說：「{safe_text}」。你剛才講到一半被插話打斷，當時已講出的前半段為：「{snippet}」。"
                 "請直接從斷掉的地方接著往下講完，不要重頭重複前半段。"
@@ -385,7 +450,11 @@ class JarvisLiveSession:
         """Inject PII-redacted background context without making Jarvis speak out loud unsolicited."""
         if not context_text or not context_text.strip():
             return False
-        safe_ctx = redact_for_google(context_text.strip(), self.config.sensitive_names_path)
+        safe_ctx = redact_for_google(
+            context_text.strip(),
+            self.config.sensitive_names_path,
+            vault=self.privacy_vault,
+        )
         self._background_context = safe_ctx
         if self._active_session is not None and hasattr(self._active_session, "send_client_content"):
             try:
@@ -405,7 +474,7 @@ class JarvisLiveSession:
         ts: float | None = None,
     ) -> None:
         """Process raw microphone PCM through AEC + BargeIn + offline ConfirmSpotter, then queue for Gemini."""
-        if not self._listening_enabled or not raw_pcm:
+        if not self._listening_enabled or not raw_pcm or self._budget_stop_event.is_set():
             return
 
         if hasattr(self.audio_io, "process_incoming_mic_pcm"):
@@ -430,7 +499,6 @@ class JarvisLiveSession:
             self._last_mic_voice_mono = now_mono
             self._last_activity_ts = now_mono
 
-        # Offline whole-utterance '確認' check when a pending red-line action is waiting
         if not is_echo and self.router.guardrails.has_pending_approval():
             if self._confirm_spotter is None:
                 self._confirm_spotter = MicConfirmSpotter(sample_rate=self.config.input_sample_rate)
@@ -456,7 +524,6 @@ class JarvisLiveSession:
         if token is None:
             return False
 
-        # Consume mic frames immediately so one utterance cannot approve two items
         self._recent_mic_non_echo_frames = 0
         if self._confirm_spotter is not None:
             self._confirm_spotter.reset()
@@ -468,39 +535,40 @@ class JarvisLiveSession:
         if res.get("status") == "denied":
             return False
 
-        if self._active_session is not None:
-            summary_json = json.dumps(res, ensure_ascii=False, default=str)
+        if self._active_session is not None and not self._budget_stop_event.is_set():
+            sanitized_res = self.privacy_vault.redact_data(res)
+            summary_json = json.dumps(sanitized_res, ensure_ascii=False, default=str)
             try:
                 await self._active_session.send_realtime_input(
-                    text=f"[系統通知：使用者已透過麥克風親口說「確認」，核准動作執行結果如下，請用 1 句話簡潔回報] {summary_json}"
+                    text=f"[系統通知：使用者已透過麥克風親口說「確認」，核准動作真實執行結果如下，請依實際結果用 1 句話誠實回報] {summary_json}"
                 )
             except Exception:
                 pass
         return True
 
     async def notify_progress(self, message: str) -> None:
-        if self._active_session is not None:
+        if self._active_session is not None and not self._budget_stop_event.is_set():
+            safe_msg = self.privacy_vault.redact(message)
             try:
                 await self._active_session.send_realtime_input(
-                    text=f"[系統進度回報，請簡短一句口頭告知使用者] {message}"
+                    text=f"[系統進度回報，請簡短一句口頭告知使用者] {safe_msg}"
                 )
             except Exception:
                 pass
 
     async def _notify_bg_task_done(self, bg: BackgroundTask) -> None:
-        if self._active_session is None:
+        if self._active_session is None or self._budget_stop_event.is_set():
             return
-        payload = json.dumps(
+        safe_payload = self.privacy_vault.redact_data(
             {
                 "task_id": bg.task_id,
                 "tool": bg.tool_name,
                 "status": bg.status.value,
                 "result": bg.result,
                 "error": bg.error,
-            },
-            ensure_ascii=False,
-            default=str,
+            }
         )
+        payload = json.dumps(safe_payload, ensure_ascii=False, default=str)
         try:
             await self._active_session.send_realtime_input(
                 text=f"[背景任務完成通知，請依真實結果用 1-2 句精簡口頭向使用者報告] {payload}"
@@ -509,21 +577,9 @@ class JarvisLiveSession:
             pass
 
     def _check_budget_before_connect(self) -> bool:
-        """Return True if within monthly budget; emit `fallback_required` and return False if >= 100%."""
-        if self.billing.is_budget_exceeded():
-            spent = self.billing.get_monthly_spent_usd()
-            limit = self.billing.monthly_limit_usd
-            msg = f"本月語音費用已達上限（已使用 {spent:.2f} 美元／上限 {limit:.2f} 美元），已自動停止連線並請改用備用大腦。"
-            self._log_info(f"\n[費用上限] {msg}")
-            self._emit(
-                "fallback_required",
-                {
-                    "reason_code": "budget_exceeded",
-                    "message": msg,
-                    "monthly_spent_usd": round(spent, 4),
-                    "monthly_limit_usd": round(limit, 2),
-                },
-            )
+        """Return True if within monthly budget; emit `fallback_required` ONCE and return False if at/near cap."""
+        if self.billing.is_budget_exceeded(precheck_next_turn=True):
+            self._emit_budget_exceeded_once()
             return False
         return True
 
@@ -533,7 +589,10 @@ class JarvisLiveSession:
         initial_greeting: str | None = None,
         max_transient_retries: int = 3,
     ) -> None:
-        """Connect to Gemini Live and maintain seamless session across ~10-min GoAway / transient drops."""
+        """Connect to Gemini Live; handle normal ~10m reconnects instantly while stopping 3x <10s flap loops."""
+        self._budget_stop_event.clear()
+        self._budget_fallback_emitted = False
+
         if not self._check_budget_before_connect():
             return
 
@@ -545,17 +604,18 @@ class JarvisLiveSession:
         consecutive_failures = 0
         use_handle = True
 
-        while not stop_ev.is_set():
+        while not stop_ev.is_set() and not self._budget_stop_event.is_set():
             if not self._check_budget_before_connect():
                 return
 
             self._force_reconnect_event.clear()
+            self._saw_go_away = False
             live_config = self.build_live_config(use_resumption_handle=use_handle)
+            conn_started_mono = time.monotonic()
 
             try:
                 async with client.aio.live.connect(model=self.config.live_model, config=live_config) as session:
                     self._active_session = session
-                    consecutive_failures = 0
                     use_handle = True
 
                     if connect_index == 0:
@@ -566,7 +626,6 @@ class JarvisLiveSession:
                             "connection_state",
                             {"state": "connected", "voice_name": self.config.voice_name, "reconnect_count": 0},
                         )
-                        # Greeting ONLY on first connection, NEVER on auto-reconnect!
                         if initial_greeting:
                             await session.send_realtime_input(text=initial_greeting)
                     else:
@@ -587,9 +646,10 @@ class JarvisLiveSession:
                     downlink = asyncio.create_task(self._downlink_loop(session, stop_ev))
                     idle_watch = asyncio.create_task(self._idle_watch_loop(stop_ev))
                     reconnect_watch = asyncio.create_task(self._force_reconnect_event.wait())
+                    budget_watch = asyncio.create_task(self._budget_stop_event.wait())
 
                     done, pending = await asyncio.wait(
-                        {uplink, downlink, idle_watch, reconnect_watch},
+                        {uplink, downlink, idle_watch, reconnect_watch, budget_watch},
                         return_when=asyncio.FIRST_COMPLETED,
                     )
                     for task in pending:
@@ -597,6 +657,13 @@ class JarvisLiveSession:
                     await asyncio.gather(*pending, return_exceptions=True)
 
                     self._active_session = None
+
+                    # 0. Monthly budget limit hit mid-session -> disconnect immediately and never reconnect! (A3)
+                    if self._budget_stop_event.is_set() or budget_watch in done:
+                        self._flush_pending_transcripts()
+                        self.audio_io.clear_playback()
+                        self._emit("connection_state", {"state": "disconnected", "reason": "budget_exceeded"})
+                        return
 
                     # 1. Explicit stop requested
                     if stop_ev.is_set():
@@ -612,23 +679,60 @@ class JarvisLiveSession:
                         self._emit("connection_state", {"state": "disconnected", "reason": "idle_sleep"})
                         return
 
-                    # 3. Forced reconnect (e.g. GoAway, voice change, or test-induced disconnect)
-                    if reconnect_watch in done:
+                    # 3. Explicit GoAway or intentional force_reconnect -> reset failure streak and reconnect immediately!
+                    if reconnect_watch in done or self._saw_go_away:
+                        consecutive_failures = 0
                         self._flush_pending_transcripts()
                         self._emit("connection_state", {"state": "reconnecting", "reason": "forced_or_go_away"})
                         continue
 
-                    # 4. Check if uplink/downlink raised an exception or stream closed (~10-min server EOF)
+                    # 4. Check if uplink/downlink raised an exception
                     for task in done:
-                        if task is reconnect_watch:
+                        if task in (reconnect_watch, budget_watch):
                             continue
                         exc = task.exception()
                         if exc and not isinstance(exc, asyncio.CancelledError):
                             raise exc
 
-                    # Server closed stream cleanly (~10-min limit) -> auto-reconnect immediately!
+                    # 5. Server closed stream (EOF): check if session survived >= 10 seconds! (A2)
+                    conn_duration = time.monotonic() - conn_started_mono
                     self._flush_pending_transcripts()
-                    self._emit("connection_state", {"state": "reconnecting", "reason": "server_stream_eof"})
+                    if conn_duration >= MIN_HEALTHY_CONNECTION_SECONDS:
+                        # Normal ~10-minute Google Live session expiry -> instant seamless reconnect!
+                        consecutive_failures = 0
+                        self._emit("connection_state", {"state": "reconnecting", "reason": "server_stream_eof"})
+                        continue
+
+                    # Premature disconnect (< 10 seconds): count as failure with increasing backoff; 3 strikes -> halt!
+                    consecutive_failures += 1
+                    if consecutive_failures >= max_transient_retries:
+                        flap_msg = (
+                            f"Google 語音連線連續 {consecutive_failures} 次在 10 秒內異常斷開，"
+                            "已停止重連並請改用備用大腦。"
+                        )
+                        self._log_info(f"\n[連線異常] {flap_msg}")
+                        self._emit("connection_state", {"state": "disconnected", "reason": "premature_disconnect"})
+                        self._emit(
+                            "fallback_required",
+                            {"reason_code": "network_error", "message": flap_msg},
+                        )
+                        return
+
+                    backoff_s = (
+                        PREMATURE_DROP_BACKOFF_SECONDS[consecutive_failures - 1]
+                        if (consecutive_failures - 1) < len(PREMATURE_DROP_BACKOFF_SECONDS)
+                        else PREMATURE_DROP_BACKOFF_SECONDS[-1] * (2 ** (consecutive_failures - len(PREMATURE_DROP_BACKOFF_SECONDS)))
+                    )
+                    self._emit(
+                        "connection_state",
+                        {
+                            "state": "reconnecting",
+                            "reason": "premature_disconnect",
+                            "attempt": consecutive_failures,
+                            "backoff_seconds": backoff_s,
+                        },
+                    )
+                    await asyncio.sleep(backoff_s)
                     continue
 
             except Exception as exc:
@@ -641,7 +745,6 @@ class JarvisLiveSession:
                     self.config.voice_fallback_used = True
                     continue
 
-                # If a stale resumption handle caused a 400/1007 error, drop handle once and fallback to 7-day memory
                 if self._resumption_handle and use_handle and any(k in str(exc).lower() for k in ("handle", "resum", "1007", "invalid argument")):
                     self._resumption_handle = None
                     use_handle = False
@@ -657,7 +760,7 @@ class JarvisLiveSession:
                     return
 
                 consecutive_failures += 1
-                if consecutive_failures > max_transient_retries:
+                if consecutive_failures >= max_transient_retries:
                     net_msg = "網路或 Google 語音連線連續中斷無法恢復，已停止重試並請改用備用大腦。"
                     self._log_info(f"\n[連線中斷] {net_msg}")
                     self._emit("connection_state", {"state": "disconnected", "reason": "network_error"})
@@ -667,22 +770,34 @@ class JarvisLiveSession:
                     )
                     return
 
+                backoff_s = (
+                    PREMATURE_DROP_BACKOFF_SECONDS[consecutive_failures - 1]
+                    if (consecutive_failures - 1) < len(PREMATURE_DROP_BACKOFF_SECONDS)
+                    else PREMATURE_DROP_BACKOFF_SECONDS[-1] * 2.0
+                )
                 self._emit(
                     "connection_state",
-                    {"state": "reconnecting", "reason": reason_code, "attempt": consecutive_failures},
+                    {"state": "reconnecting", "reason": reason_code, "attempt": consecutive_failures, "backoff_seconds": backoff_s},
                 )
-                await asyncio.sleep(min(1.2, 0.35 * consecutive_failures))
+                await asyncio.sleep(backoff_s)
 
     async def _mic_uplink_loop(self, session: Any, stop_event: asyncio.Event) -> None:
         from google.genai import types  # type: ignore
 
-        while not stop_event.is_set():
+        while not stop_event.is_set() and not self._budget_stop_event.is_set():
             try:
                 chunk = await asyncio.wait_for(self.audio_io.mic_queue.get(), timeout=0.2)
             except asyncio.TimeoutError:
                 continue
             if not self._listening_enabled or not chunk:
                 continue
+            # Pre-check in-flight audio input budget so continuous audio can't blow past monthly cap
+            in_sec_so_far = (self._turn_mic_audio_bytes + len(chunk)) / float(max(1, self.config.input_sample_rate * 2))
+            proj_usd = self.billing.estimate_usd(audio_in_seconds_fallback=in_sec_so_far)
+            if self.billing.is_budget_exceeded(projected_extra_usd=proj_usd):
+                self._record_turn_usage(None)
+                self._emit_budget_exceeded_once()
+                return
             self._turn_mic_audio_bytes += len(chunk)
             await session.send_realtime_input(
                 audio=types.Blob(
@@ -692,13 +807,15 @@ class JarvisLiveSession:
             )
 
     async def _downlink_loop(self, session: Any, stop_event: asyncio.Event) -> None:
-        while not stop_event.is_set() and not self._force_reconnect_event.is_set():
+        while not stop_event.is_set() and not self._force_reconnect_event.is_set() and not self._budget_stop_event.is_set():
             received_any = False
             async for message in session.receive():
                 received_any = True
-                if stop_event.is_set() or self._force_reconnect_event.is_set():
+                if stop_event.is_set() or self._force_reconnect_event.is_set() or self._budget_stop_event.is_set():
                     return
                 await self.handle_server_message(session, message)
+                if self._budget_stop_event.is_set():
+                    return
             if not received_any:
                 break
 
@@ -743,24 +860,26 @@ class JarvisLiveSession:
         full_asst = "".join(self._assistant_turn_fragments).strip()
         self._assistant_turn_fragments.clear()
         if full_asst:
-            self._on_transcript("assistant", full_asst)
-            self.memory.log_turn("assistant", full_asst)
+            # Unmask any `[KIND_N]` tokens if the model echoed a placeholder back to the boss
+            spoken_asst = self.privacy_vault.unmask(full_asst)
+            self._on_transcript("assistant", spoken_asst)
+            self.memory.log_turn("assistant", spoken_asst)
             self._turn_text_out_chars += len(full_asst)
             tid = getattr(self.audio_io, "current_turn_id", 1)
-            self._emit("assistant_transcript", {"text": full_asst, "final": True, "turn_id": tid})
-        return full_asst
+            self._emit("assistant_transcript", {"text": spoken_asst, "final": True, "turn_id": tid})
+            return spoken_asst
+        return ""
 
     def _flush_pending_transcripts(self) -> None:
         self._flush_user_transcript_if_any()
         self._flush_assistant_transcript_if_any()
 
-    def _record_turn_usage(self, usage_meta: Any | None = None) -> None:
-        """Record turn usage in `UsageLedger` (including during mute mode!) and enforce 80%/100% rules."""
+    @staticmethod
+    def _extract_tokens_from_usage_meta(usage_meta: Any | None) -> tuple[int, int, int, int]:
         text_in = 0
         audio_in = 0
         text_out = 0
         audio_out = 0
-
         if usage_meta is not None:
             for item in getattr(usage_meta, "prompt_tokens_details", None) or []:
                 mod = str(getattr(item, "modality", "")).upper()
@@ -776,11 +895,15 @@ class JarvisLiveSession:
                     audio_out += cnt
                 else:
                     text_out += cnt
-
             if (text_in + audio_in) == 0:
                 text_in = int(getattr(usage_meta, "prompt_token_count", 0) or 0)
             if (text_out + audio_out) == 0:
                 audio_out = int(getattr(usage_meta, "response_token_count", 0) or 0)
+        return text_in, audio_in, text_out, audio_out
+
+    def _record_turn_usage(self, usage_meta: Any | None = None) -> None:
+        """Record turn usage in `UsageLedger` (including during mute mode!) and enforce hard 80%/100% cap."""
+        text_in, audio_in, text_out, audio_out = self._extract_tokens_from_usage_meta(usage_meta)
 
         in_sec = self._turn_mic_audio_bytes / float(max(1, self.config.input_sample_rate * 2))
         out_sec = self._turn_out_audio_bytes / float(max(1, self.config.output_sample_rate * 2))
@@ -817,17 +940,26 @@ class JarvisLiveSession:
                 },
             )
         if snap.limit_reached:
-            msg = f"本月語音費用已達上限（{snap.monthly_spent_usd:.2f}／{snap.monthly_limit_usd:.2f} 美元），即將停止並切換至備用大腦。"
-            self._emit(
-                "fallback_required",
-                {"reason_code": "budget_exceeded", "message": msg, **snap.to_dict()},
-            )
+            self._emit_budget_exceeded_once(spent=snap.monthly_spent_usd, extra_fields=snap.to_dict())
 
     async def handle_server_message(self, session: Any, message: Any) -> None:
         """Process one incoming Gemini Live server message (resumption, GoAway, audio, transcripts, tools)."""
-        # Cache latest turn usage_metadata so we record accurately once on turn_complete
-        if getattr(message, "usage_metadata", None) is not None:
-            self._latest_turn_usage_meta = getattr(message, "usage_metadata", None)
+        if self._budget_stop_event.is_set():
+            return
+
+        # Cache latest turn usage_metadata & check mid-turn projected spend BEFORE turn_complete (A3)
+        um_incoming = getattr(message, "usage_metadata", None)
+        if um_incoming is not None:
+            self._latest_turn_usage_meta = um_incoming
+            ti, ai, to, ao = self._extract_tokens_from_usage_meta(um_incoming)
+            proj_usd = self.billing.estimate_usd(ti, ai, to, ao)
+            sc_check = getattr(message, "server_content", None)
+            is_turn_done = bool(sc_check and getattr(sc_check, "turn_complete", False))
+            if not is_turn_done and self.billing.is_budget_exceeded(projected_extra_usd=proj_usd):
+                self._latest_turn_usage_meta = None
+                self._record_turn_usage(um_incoming)
+                self._emit_budget_exceeded_once()
+                return
 
         # 1. Session resumption handle update
         resump = getattr(message, "session_resumption_update", None)
@@ -839,6 +971,7 @@ class JarvisLiveSession:
         # 2. Proactive reconnect before ~10-minute GoAway disconnect
         go_away = getattr(message, "go_away", None)
         if go_away is not None:
+            self._saw_go_away = True
             self._force_reconnect_event.set()
 
         # 3. Server content (interruptions, transcriptions, audio chunks, turn completion)
@@ -849,6 +982,7 @@ class JarvisLiveSession:
                     self._interrupted_assistant_text = "".join(self._assistant_turn_fragments).strip()
                 self._flush_assistant_transcript_if_any()
                 self._speaking_turn_active = False
+                self._turn_enqueued_audio_bytes = 0
                 self.audio_io.clear_playback()
                 self.router.notify_speech_interrupted()
                 self._last_activity_ts = time.monotonic()
@@ -857,6 +991,8 @@ class JarvisLiveSession:
                 um = getattr(self, "_latest_turn_usage_meta", None)
                 self._latest_turn_usage_meta = None
                 self._record_turn_usage(um)
+                if self._budget_stop_event.is_set():
+                    return
 
             in_tx = getattr(server_content, "input_transcription", None)
             if in_tx and getattr(in_tx, "text", None):
@@ -872,15 +1008,15 @@ class JarvisLiveSession:
 
             out_tx = getattr(server_content, "output_transcription", None)
             if out_tx and getattr(out_tx, "text", None):
-                # Once assistant starts speaking, finalize the preceding user utterance
                 user_utt = self._flush_user_transcript_if_any()
                 if user_utt:
                     await self._check_user_utterance_hooks(session, user_utt)
 
-                frag = str(out_tx.text)
+                frag = self.privacy_vault.unmask(str(out_tx.text))
                 self._last_activity_ts = time.monotonic()
                 if not self._speaking_turn_active:
                     self._speaking_turn_active = True
+                    self._turn_enqueued_audio_bytes = 0
                     self._emit("thinking", {"active": False})
                     self._emit("speech_started", {"turn_id": getattr(self.audio_io, "current_turn_id", 1)})
                 self._assistant_turn_fragments.append(frag)
@@ -904,10 +1040,12 @@ class JarvisLiveSession:
                         tid = getattr(self.audio_io, "current_turn_id", 1)
                         if not self._speaking_turn_active:
                             self._speaking_turn_active = True
+                            self._turn_enqueued_audio_bytes = 0
                             self._emit("thinking", {"active": False})
                             self._emit("speech_started", {"turn_id": tid})
                         if not self._output_muted:
                             self.audio_io.enqueue_audio(pcm_bytes, turn_id=tid)
+                            self._turn_enqueued_audio_bytes += len(pcm_bytes)
                             self._emit(
                                 "audio_chunk",
                                 {
@@ -927,14 +1065,31 @@ class JarvisLiveSession:
                     self._emit("speech_ended", {"turn_id": getattr(self.audio_io, "current_turn_id", 1)})
                 self._emit("thinking", {"active": False})
 
-                # If this turn just finished speaking a red-line confirmation question, open the 30s mic window now!
+                # A4: NEVER open 30s confirmation window on turn_complete before speaker actually finishes playing!
+                # - In Bridge / NullAudioIO mode (`has_local_speaker_playback == False`): MUST wait for external
+                #   `prompt_playback_done` (auto-cancels at 60s if not received).
+                # - In Standalone PyAudioIO mode (`has_local_speaker_playback == True`): wait until local
+                #   `_play_buffer`/`_play_deque` actually drains to 0 bytes (or open now ONLY if 0 unplayed bytes remain).
                 if self._awaiting_prompt_approval_id:
-                    self.router.guardrails.mark_prompt_spoken(self._awaiting_prompt_approval_id)
+                    apr_id = self._awaiting_prompt_approval_id
                     self._awaiting_prompt_approval_id = None
+                    if getattr(self.audio_io, "has_local_speaker_playback", False):
+                        has_unplayed = (
+                            self.audio_io.has_unplayed_audio()
+                            if hasattr(self.audio_io, "has_unplayed_audio")
+                            else False
+                        )
+                        if has_unplayed:
+                            self._waiting_local_drain_approval_id = apr_id
+                        else:
+                            self.router.guardrails.mark_prompt_spoken(apr_id)
 
+                self._turn_enqueued_audio_bytes = 0
                 um = getattr(self, "_latest_turn_usage_meta", None)
                 self._latest_turn_usage_meta = None
                 self._record_turn_usage(um)
+                if self._budget_stop_event.is_set():
+                    return
 
         # 4. Tool calls
         tool_call = getattr(message, "tool_call", None)
@@ -947,7 +1102,7 @@ class JarvisLiveSession:
             asyncio.create_task(self._dispatch_tool_calls(session, list(tool_call.function_calls)))
 
     async def _check_user_utterance_hooks(self, session: Any, user_utt: str) -> None:
-        """Handle whole-utterance mic confirmation, voice brake ('停'), and interrupted continuation ('繼續')."""
+        """Handle whole-utterance mic confirmation, voice brake ('停'), and clearing halt on new spoken commands (B2)."""
         clean = user_utt.strip()
         if not clean:
             return
@@ -957,7 +1112,10 @@ class JarvisLiveSession:
             self.router.emergency_stop_all()
             return
 
-        # Whole-utterance mic-only '確認' verification (requires genuine non-echo mic frames!)
+        # Any new non-stop spoken utterance from the boss clears the previous stop latch so new commands run directly (B2)!
+        if not self._last_input_was_text and self._recent_mic_non_echo_frames >= 1:
+            self.router.reset_emergency_stop()
+
         if (
             self.router.guardrails.has_pending_approval()
             and not self._last_input_was_text
@@ -970,7 +1128,6 @@ class JarvisLiveSession:
             )
             return
 
-        # Reset mic frame counter after non-confirm utterance concludes
         self._recent_mic_non_echo_frames = 0
 
     async def _dispatch_tool_calls(self, session: Any, function_calls: list[Any]) -> None:
@@ -987,13 +1144,15 @@ class JarvisLiveSession:
                 fc_args,
                 on_background_complete=self._notify_bg_task_done,
             )
+            # A6: Scrub ALL tool results (window titles, clipboard, filenames, emails, etc.) before sending to Google!
+            safe_result = self.privacy_vault.redact_data(result)
             responses.append(
                 types.FunctionResponse(
                     name=fc_name,
                     id=fc_id,
-                    response=result,
+                    response=safe_result,
                 )
             )
 
-        if responses:
+        if responses and not self._budget_stop_event.is_set():
             await session.send_tool_response(function_responses=responses)
