@@ -27,3 +27,22 @@ jobs:
       - name: self-test
         if: always()
         run: python archie_exe_entry.py --self-test
+      - name: build test exe (artifact only)
+        run: |
+          pip install pyinstaller
+          pyinstaller --noconfirm --onefile --console --name Archie-1.6-test --paths . --collect-all sounddevice --collect-all google.genai --collect-all certifi --collect-all sherpa_onnx --hidden-import comtypes.stream --hidden-import pycaw.pycaw --hidden-import pygetwindow --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 archie_exe_entry.py
+      - name: check exe
+        shell: bash
+        run: |
+          ./dist/Archie-1.6-test.exe --check-install
+          ./dist/Archie-1.6-test.exe --self-test
+          printf '{"v":1,"type":"ping","seq":1,"ts":0}\n{"v":1,"type":"shutdown","seq":2,"ts":0}\n' | GEMINI_API_KEY=dummy ./dist/Archie-1.6-test.exe --mode bridge --dry-run > out.jsonl
+          cut -c1-160 out.jsonl
+          grep -q '"ready"' out.jsonl && grep -q '"pong"' out.jsonl
+          test ! -e "$USERPROFILE/.archie_voice_pc"
+          sha256sum dist/Archie-1.6-test.exe
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Archie-1.6-test
+          path: jarvis_brain/dist/Archie-1.6-test.exe
+          retention-days: 7

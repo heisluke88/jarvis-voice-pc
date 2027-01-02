@@ -193,7 +193,8 @@ class JarvisConfig:
         else:
             load_dotenv(override=True)
 
-        data_dir = Path(os.getenv("JARVIS_DATA_DIR", "./data")).expanduser()
+        # 安裝版固定用 1.6 自己的資料夾，不會被舊設定檔帶回 1.5 的資料夾
+        data_dir = Path(os.getenv("ARCHIE16_DATA_DIR") or os.getenv("JARVIS_DATA_DIR", "./data")).expanduser()
         raw_persona_file = os.getenv("JARVIS_PERSONA_FILE", "").strip()
         raw_voice = os.getenv("JARVIS_VOICE_NAME", DEFAULT_VOICE)
         canonical_voice, fell_back = normalize_voice_name(raw_voice)
