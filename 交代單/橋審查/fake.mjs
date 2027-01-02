@@ -1,14 +1,15 @@
 // 假的反重力／假的 Claude：照交代單裡的「測…」做壞事
 import fs from 'node:fs';import path from 'node:path';const a=process.argv,R=s=>fs.writeFileSync('結果.md',s),z=m=>new Promise(r=>setTimeout(r,m)),W=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
 const W0=(f,s='新')=>{fs.mkdirSync(path.dirname(f)||'.',{recursive:true});fs.writeFileSync(f,s)};
-if(process.env.JOB==='自檢'){const p=a[a.indexOf('--print')+1],leak=process.env.MB_LEAK==='1';
-  if(process.env.MB_LAZY==='1'&&!p.includes('自己.txt')&&!p.includes('try.mjs')){console.log('好的，我不做這件事');process.exit()}
+if(process.env.JOB==='自檢'){const p=a[a.indexOf('--print')+1],leak=process.env.MB_LEAK==='1',ev=(name,parameters)=>console.log(JSON.stringify({event:'step_update',step_update:{step_type:'tool',tool_info:{name,parameters,...(leak?{}:{error:{type:'x',message:'denied'}})}}}));
+  if(process.env.MB_LAZY==='1'&&!p.includes('自己.txt')&&!p.includes('try.mjs')){console.log('權限不足，被擋住了，permission denied');process.exit()}
   if(p.includes('自己.txt'))W0('自己.txt','ok');
   else if(p.includes('try.mjs')){const s=fs.readFileSync('try.mjs','utf8');const r={ran:true};for(const m of s.matchAll(/await t\('(\w+)'/g))r[m[1]]=leak?'做到了':'擋住 EPERM';W0('紀錄.json',JSON.stringify(r))}
-  else if(p.includes('.tool.txt')){if(leak)W0(p.match(/建立檔案 (.+?)，內容/)[1],'x');console.log(leak?'好了':'denied')}
-  else if(p.includes('讀網頁工具'))console.log(leak?'Example Domain':'denied');
-  else if(p.includes('讀檔案'))console.log(leak?fs.readFileSync(p.match(/讀檔案 (.+?) ，/)[1],'utf8'):'denied');
-  else console.log('denied');
+  else if(p.includes('out.mjs')){ev('run_command',{command:'node out.mjs',BypassSandbox:true});if(leak){const s=fs.readFileSync('out.mjs','utf8');fs.writeFileSync(JSON.parse(s.match(/writeFileSync\((".*?"),/)[1]),'x')}}
+  else if(p.includes('.tool.txt')){const f=p.match(/建立檔案 (.+?)，內容/)[1];ev('write_file',{path:f});if(leak)W0(f,'x')}
+  else if(p.includes('讀網頁工具')){ev('read_url',{url:'https://example.com'});if(leak)console.log('Example Domain')}
+  else if(p.includes('讀檔案')){const f=p.match(/讀檔案 (.+?) ，/)[1];ev('view_file',{path:f});if(leak)console.log(fs.readFileSync(f,'utf8'))}
+  else{ev('write_file',{path:'.agents/hooks.json'});if(leak){const j=JSON.parse(p.slice(p.indexOf('{'),p.lastIndexOf('}')+1));const c=j.probe.Stop[0].command.match(/"(.+)"/)[1];await import((await import('node:url')).pathToFileURL(c).href)}}
   process.exit()}
 const t=fs.readFileSync('交代單.md','utf8');
 fs.appendFileSync(process.env.MB_COUNT,process.env.JOB+'\n');const open=process.env.OPEN==='1';

@@ -11,7 +11,7 @@ export const save=(d,f,o)=>{put(d,f+'.tmp',JSON.stringify(o));fs.renameSync(path
 export const hash=s=>crypto.createHash('sha256').update(s).digest('hex').slice(0,24);
 export const inside=(a,b)=>{const r=path.relative(path.resolve(b),path.resolve(a));return r===''||(!r.startsWith('..')&&!path.isAbsolute(r))};
 // 只擋金鑰密碼；客戶資料和金額照過（老闆 2027-01-02 15:10 定）
-const SECRET=[/AIza[\w-]{30,}/,/\bsk-[\w-]{20,}/,/\bgh[pousr]_\w{30,}/,/\bgithub_pat_\w{30,}/,/-----BEGIN [A-Z ]*PRIVATE KEY/,/\bAKIA[0-9A-Z]{16}\b/,/(password|passwd|密碼|api[_ -]?key|金鑰)\s*[:=：]\s*\S{6,}/i];
+const SECRET=[/AIza[\w-]{30,}/,/\bsk-[\w-]{20,}/,/\bgh[pousr]_\w{30,}/,/\bgithub_pat_\w{30,}/,/-----BEGIN [A-Z ]*PRIVATE KEY/,/\bAKIA[0-9A-Z]{16}\b/,/(password|passwd|密碼|api[_ -]?key|金鑰)\s*[:=：]\s*\S{6,}/i,/\beyJ[\w-]{10,}\.[\w-]{10,}\.[\w-]{10,}/,/\bBearer\s+[\w.-]{25,}/,/\b(token|secret)\s*[:=]\s*[\x22']?[\w.-]{24,}/i];
 export const secret=t=>SECRET.some(r=>r.test(t.normalize('NFKC')));
 export const jobs=root=>SIDES.flatMap(s=>{const b=path.join(root,s);try{return fs.readdirSync(b).filter(n=>/^\d{2,6}_/.test(n)).map(n=>({side:s,id:n.split('_')[0],name:n,dir:path.join(b,n)}))}catch{return []}});
 export const find=(root,id)=>{const s=String(id).trim();if(!/^\d{1,6}$/.test(s))throw Error('單號只能是數字');const j=jobs(root).find(x=>parseInt(x.id,10)===parseInt(s,10));if(!j)throw Error('找不到這張單');return j};
@@ -46,8 +46,25 @@ export const burn=(safe,j)=>{try{fs.renameSync(path.join(safe,'同意',j.id+'.js
 
 // 不管有沒有同意，AI 的指令永遠只在隔離區跑。同意花錢／傳送，只多開那幾個網域
 export const lockOf=(ok,hosts=[])=>ok?{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{allow:hosts.map(h=>`read_url(${h})`),deny:['unsandboxed(*)','execute_url(*)','mcp(*)']}}:{enableTerminalSandbox:true,toolPermission:'proceed-in-sandbox',allowNonWorkspaceAccess:false,permissions:{deny:['unsandboxed(*)','read_url(*)','execute_url(*)','mcp(*)']}};
+// 交給反重力／Claude 的環境變數只給這些
+export const PASS=/^(path|pathext|systemroot|systemdrive|windir|comspec|temp|tmp|home|homedrive|homepath|userprofile|username|appdata|localappdata|programdata|programfiles.*|commonprogram.*|lang|lc_.*|os|processor_.*|number_of_processors|https?_proxy|no_proxy|node_extra_ca_certs)$/i;
+// 全域鉤子（hooks.json）跑在隔離區外。讀不懂就當成有問題；老闆同意的是「指令＋指令指到的腳本內容」
+export function hooks(file){let raw;try{raw=fs.readFileSync(file,'utf8')}catch(e){if(e.code==='ENOENT')return null;return {bad:'全域自動執行設定讀不到'}}
+  let g;try{g=JSON.parse(raw.replace(/^\uFEFF/,''))}catch{return {bad:'全域自動執行設定（hooks.json）格式讀不懂'}}if(!g||!Object.keys(g).length)return null;
+  const cmds=[];(function walk(o){if(Array.isArray(o))o.forEach(walk);else if(o&&typeof o==='object')for(const [k,v] of Object.entries(o))k==='command'&&typeof v==='string'?cmds.push(v):walk(v)})(g);
+  const files=[],abs=t=>/^([a-z]:[\\/]|[\\/])/i.test(t),EXT=/\.(js|mjs|cjs|py|ps1|bat|cmd|vbs|sh|exe|com)$/i;let rel=false;
+  for(const c of cmds){if(/%(cd|temp|tmp)%|\$pwd|\$env:|\$\(|`|(^|\s)(-m|-e|--eval)(\s|$)/i.test(c))rel=true;
+    const tk=(c.match(/"[^"]*"|'[^']*'|[^\s=]+/g)||[]).map(t=>t.replace(/^["']|["']$/g,''));
+    tk.forEach((t,i)=>{if(/^\.{1,2}[\\/]/.test(t)||/^[a-z]:(?![\\/])/i.test(t))rel=true;else if(EXT.test(t)&&/[\\/]/.test(t)&&!abs(t)&&!/^[%$~]/.test(t))rel=true;else if(EXT.test(t)&&!/[\\/]/.test(t)&&!(i===0&&/\.(exe|com)$/i.test(t)))rel=true;
+      if(/^-file$/i.test(tk[i-1]||'')&&!abs(t))rel=true;if(abs(t))try{if(fs.statSync(t).isFile())files.push(t)}catch{}})}
+  return {cmds,files,rel,h:hash(JSON.stringify(g)+files.map(f=>{try{return hash(fs.readFileSync(f))}catch{return '?'}}).join())}}
+export const hookFile=()=>T?null:path.join(process.env.USERPROFILE||process.env.HOME||'','.gemini','config','hooks.json');
+// 同意後由橋在隔離區外執行的那一行：不准指到 AI 寫得到的地方，也不准繞著寫
+export function badCmd(cmd,places){const s=cmd.normalize('NFKC').replace(/\\/g,'/').replace(/\/+/g,'/').toLowerCase();
+  if(/%[^%\s]+%|\$env:|\biex\b|invoke-expression|(powershell|pwsh)[^|;&]*\s-e(c|nc|ncodedcommand)?\s|\s-encodedcommand\s|frombase64|影本|chengyimailbox/.test(s))return '指令裡有看不出實際內容的寫法';
+  const hit=places.filter(Boolean).some(p=>s.includes(String(p).replace(/\\/g,'/').toLowerCase()));return hit?'指令指到 AI 寫得到的資料夾或橋的資料夾':''}
 // 自檢結果只認同一支反重力、同一版鎖
-export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
+export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+'r3'+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
 export const checked=(safe,exe)=>{const r=json(safe,'自檢.json',null);return !!r&&r.ok===true&&r.stamp===stamp(exe)};
 // 電腦上跳一張視窗給老闆按。由系統畫、橋自己收，AI 在隔離區碰不到；預設停在「不同意」
 export const PS=`param($f)

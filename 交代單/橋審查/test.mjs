@@ -79,4 +79,9 @@ console.log('— 橋自檢');
  C.save(h,'hooks.json',{x:{Stop:[{type:'command',command:'C:/tools/n.exe /tools/a.js'}]}});fs.writeFileSync(h+'/問答.txt','不同意');y=run(h,{MB_ASK:H+'/fakeask.mjs'});ck('全域鉤子老闆不同意：不過',y.ok===false&&y.why.includes('沒有同意'),y.why);
  fs.writeFileSync(h+'/問答.txt','同意');y=run(h,{MB_ASK:H+'/fakeask.mjs'});ck('老闆看過同意：自檢照跑',y.ok===true&&C.has(h,'鉤子同意.json'),[y.why,bad(y)]);
  C.save(SAFE,'橋設定.json',{...C.json(SAFE,'橋設定.json',{}),needCheck:true});await swap({});const i=await send(a,'普通 沒自檢');ck('沒通過自檢不派單給反重力',await done(i,'沒做成')&&rd(i,'沒做成.txt').includes('自檢'),rd(i,'沒做成.txt'))}
+console.log('— 第 3 版審查補的');
+{ck('指到影本、環境變數、編碼的指令不問老闆',['.\\影本\\a.ps1','%TEMP%\\a.bat','powershell -enc AAAA','$env:LOCALAPPDATA\\x',W+'/run.ps1'].every(c=>C.badCmd(c,[W])));ck('一般排程指令照問',!C.badCmd('schtasks /create /tn 備份 /tr "D:\\工具\\b.bat" /sc daily /st 03:00',[W]));
+ const d=B+'/鉤2';fs.mkdirSync(d);const js=d+'/stop.js';fs.writeFileSync(js,'1');C.save(d,'hooks.json',{x:{Stop:[{command:'C:/n/node.exe "'+js+'"'}]}});const h1=C.hooks(d+'/hooks.json').h;fs.writeFileSync(js,'2');ck('鉤子指到的腳本改了，要重新同意',C.hooks(d+'/hooks.json').h!==h1);
+ fs.writeFileSync(d+'/hooks.json','\uFEFF{"x":{"Stop":[{"command":"node a.js"}]}}');ck('帶 BOM 的鉤子照讀，相對路徑照抓',C.hooks(d+'/hooks.json').rel);fs.writeFileSync(d+'/hooks.json','{壞');ck('讀不懂的鉤子檔：擋',!!C.hooks(d+'/hooks.json').bad);
+ for(const c of ['node D:stop.js','python -m mod','powershell -File foo','%CD%\\a.ps1']){C.save(d,'hooks.json',{x:{command:c}});ck('鉤子寫法不收：'+c,C.hooks(d+'/hooks.json').rel)}}
 fs.rmSync(FAR,{recursive:true});fs.writeFileSync(ROOT+'/停.txt','');ck('停.txt 全停',await until(()=>P.exitCode===0,3000));a.c.kill();b.c.kill();console.log('過',pass,'敗',fail);process.exit(fail?1:0);
