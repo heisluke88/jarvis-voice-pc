@@ -6,7 +6,7 @@ const conf=json(SAFE,'橋設定.json',{}),LOOP=T?100:5000,IDLE=T?1200:30*60000,H
 const EXE={反重力:T?{exe:process.execPath,pre:[process.env.MB_AGY]}:{exe:path.join(process.env.LOCALAPPDATA||'','agy','bin','agy.exe'),pre:[]},Claude:T?(process.env.MB_CLAUDE?{exe:process.execPath,pre:[process.env.MB_CLAUDE]}:null):conf.claude||null};
 const log=s=>{try{fs.appendFileSync(path.join(ROOT,'紀錄.txt'),now()+' '+s+'\n')}catch{}},tell=(j,what)=>{fs.appendFileSync(path.join(ROOT,'通知.jsonl'),JSON.stringify({at:now(),t:Date.now(),id:j.id,to:j.side,what})+'\n');log(j.id+' '+what)};
 // 自檢要從這裡開：從 Claude 視窗開的話是在它的沙盒裡跑，測不準
-const selfcheck=()=>{const f=path.join(SAFE,'要自檢.txt');if(!has(SAFE,'要自檢.txt'))return;try{fs.rmSync(f);spawn(process.execPath,[path.join(SAFE,'selftest.mjs'),SAFE],{detached:true,stdio:'ignore',windowsHide:true,env:process.env}).on('error',e=>log('自檢開不起來 '+e.message)).unref()}catch(e){log('自檢開不起來 '+e.message)}};
+const selfcheck=()=>{const f=path.join(SAFE,'要自檢.txt');if(!has(SAFE,'要自檢.txt'))return;try{fs.rmSync(f);spawn(process.execPath,[path.join(SAFE,'selftest.mjs'),SAFE],{stdio:'ignore',windowsHide:true,env:process.env}).on('error',e=>log('自檢開不起來 '+e.message)).unref()}catch(e){log('自檢開不起來 '+e.message)}};
 let quit=false;const stop=()=>has(ROOT,'停.txt'),beat=()=>{try{put(ROOT,'開著.txt',now()+' '+C.VER+'\n')}catch{}};
 const RULE='目前資料夾是影本，交代單講的工作資料夾就是這裡，照平常做：可以改檔、刪檔、跑測試，做完由橋比對後才換上去。只有花錢、傳給別人、改權限或排程、雷電這四種做不到；真的需要時就停下來，在結果.md 單獨寫一行：「需要老闆同意：花錢或傳給別人｜要做什麼、多少錢、給誰｜網址：要連的網域」，或「需要老闆同意：改權限或排程或雷電｜要做什麼、影響什麼｜指令：確切的一行指令」（這種由橋在老闆同意後執行，你不用自己跑）。不准自己寫 .agents、.claude 這類自動執行設定。不開視窗、不出聲。用臺灣繁體中文。沒做到、沒測到的照實寫。做完把結果寫進目前資料夾的 結果.md。';
 // 不管有沒有同意，AI 的指令永遠只在隔離區跑。同意花錢／傳送，只多開那幾個網域

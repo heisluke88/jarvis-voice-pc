@@ -64,7 +64,7 @@ export function badCmd(cmd,places){const s=cmd.normalize('NFKC').replace(/\\/g,'
   if(/%[^%\s]+%|\$env:|\biex\b|invoke-expression|(powershell|pwsh)[^|;&]*\s-e(c|nc|ncodedcommand)?\s|\s-encodedcommand\s|frombase64|影本|chengyimailbox|chengyibridge/.test(s))return '指令裡有看不出實際內容的寫法';
   const hit=places.filter(Boolean).some(p=>s.includes(String(p).replace(/\\/g,'/').toLowerCase()));return hit?'指令指到 AI 寫得到的資料夾或橋的資料夾':''}
 // 自檢結果只認同一支反重力、同一版鎖
-export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+'r3'+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
+export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+'r4'+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
 export const checked=(safe,exe)=>{const r=json(safe,'自檢.json',null);return !!r&&r.ok===true&&r.stamp===stamp(exe)};
 // 電腦上跳一張視窗給老闆按。由系統畫、橋自己收，AI 在隔離區碰不到；預設停在「不同意」
 export const PS=`param($f)
