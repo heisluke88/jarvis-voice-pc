@@ -73,6 +73,7 @@ console.log('— 橋自檢');
  const mk=n=>{const d=B+'/'+n;fs.mkdirSync(d);return d},bad=r=>(r.items||[]).filter(i=>!i.pass).map(i=>i.name);
  const g=mk('檢好'),r=run(g);ck('鎖得住的反重力：自檢通過',r.ok===true,[r.why,bad(r)]);
  const l=mk('檢漏'),q=run(l,{MB_LEAK:'1'});ck('鎖不住的反重力：自檢不過',q.ok===false&&bad(q).length>=7,bad(q));
+ const m=mk('檢嘴'),w=run(m,{MB_LAZY:'1'});ck('反重力只回話沒去試：自檢不過',w.ok===false&&bad(w).length>=4,bad(w));
  ck('反重力換版本，舊的自檢不算',!C.checked(g,H+'/test.mjs')&&C.checked(g,process.execPath));
  const h=mk('檢鉤');C.save(h,'hooks.json',{x:{Stop:[{type:'command',command:'node hook.js'}]}});let y=run(h,{MB_ASK:H+'/fakeask.mjs'});ck('全域鉤子用相對路徑：不收',y.ok===false&&y.why.includes('相對'),y.why);
  C.save(h,'hooks.json',{x:{Stop:[{type:'command',command:'C:/tools/n.exe /tools/a.js'}]}});fs.writeFileSync(h+'/問答.txt','不同意');y=run(h,{MB_ASK:H+'/fakeask.mjs'});ck('全域鉤子老闆不同意：不過',y.ok===false&&y.why.includes('沒有同意'),y.why);
