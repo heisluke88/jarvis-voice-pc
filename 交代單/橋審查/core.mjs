@@ -61,7 +61,7 @@ export function hooks(file){let raw;try{raw=fs.readFileSync(file,'utf8')}catch(e
 export const hookFile=()=>T?null:path.join(process.env.USERPROFILE||process.env.HOME||'','.gemini','config','hooks.json');
 // 同意後由橋在隔離區外執行的那一行：不准指到 AI 寫得到的地方，也不准繞著寫
 export function badCmd(cmd,places){const s=cmd.normalize('NFKC').replace(/\\/g,'/').replace(/\/+/g,'/').toLowerCase();
-  if(/%[^%\s]+%|\$env:|\biex\b|invoke-expression|(powershell|pwsh)[^|;&]*\s-e(c|nc|ncodedcommand)?\s|\s-encodedcommand\s|frombase64|影本|chengyimailbox/.test(s))return '指令裡有看不出實際內容的寫法';
+  if(/%[^%\s]+%|\$env:|\biex\b|invoke-expression|(powershell|pwsh)[^|;&]*\s-e(c|nc|ncodedcommand)?\s|\s-encodedcommand\s|frombase64|影本|chengyimailbox|chengyibridge/.test(s))return '指令裡有看不出實際內容的寫法';
   const hit=places.filter(Boolean).some(p=>s.includes(String(p).replace(/\\/g,'/').toLowerCase()));return hit?'指令指到 AI 寫得到的資料夾或橋的資料夾':''}
 // 自檢結果只認同一支反重力、同一版鎖
 export const stamp=exe=>{try{const s=fs.statSync(exe);return hash(VER+'r3'+JSON.stringify(lockOf())+s.size+':'+Math.round(s.mtimeMs))}catch{return ''}};
