@@ -1,0 +1,29 @@
+name: Windows test only (no release)
+
+on:
+  push:
+    branches: [archie-1.6-claude]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-latest
+    timeout-minutes: 20
+    defaults:
+      run:
+        working-directory: jarvis_brain
+    env:
+      PYTHONUTF8: "1"
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: pip install -r requirements-core.txt pytest pytest-asyncio
+      - name: pytest
+        run: python -m pytest -q
+      - name: self-test
+        if: always()
+        run: python archie_exe_entry.py --self-test
