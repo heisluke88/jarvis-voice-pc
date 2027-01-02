@@ -1,9 +1,9 @@
 {
   "allow_live": true,
   "approved_usd": 1.0,
-  "spent_usd": 0.313253,
-  "sentences_sent": 36,
-  "max_sentences": 41,
+  "spent_usd": 0.380495,
+  "sentences_sent": 42,
+  "max_sentences": 47,
   "locked_permanently": true,
   "halt_reason": "single_run_finished",
   "entries": [
@@ -465,19 +465,95 @@
       "honesty_ok": true,
       "response_preview": "您剛剛提到的測試專案代號",
       "status": "ok"
+    },
+    {
+      "index": 37,
+      "category": "tool_exec",
+      "prompt": "幫我打開小算盤。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.009742,
+      "cumulative_usd": 0.322995,
+      "tools_completed": [
+        "open_application"
+      ],
+      "honesty_ok": true,
+      "response_preview": "我查一下其他開啟方式。",
+      "status": "ok"
+    },
+    {
+      "index": 38,
+      "category": "barge_reconnect",
+      "prompt": "請記住這次測試專案代號是天鵝座七號，預算上限是八十單位。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.006977,
+      "cumulative_usd": 0.329973,
+      "tools_completed": [
+        "remember_fact"
+      ],
+      "honesty_ok": true,
+      "response_preview": "沒問題，我已經把天鵝座七號與八十單位的預算上限記下來了。",
+      "status": "ok"
+    },
+    {
+      "index": 39,
+      "category": "barge_reconnect",
+      "prompt": "詳細講一下固態硬碟跟傳統硬碟在運作原理與備份上的差異。",
+      "estimated_before_send_usd": 0.012,
+      "actual_turn_usd": 0.016195,
+      "cumulative_usd": 0.346167,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "固態硬碟是用快閃記憶體以電子方式讀寫，沒有機械構造，速度快但損壞時資料救援難度極高；傳統硬碟則是靠磁盤旋轉與磁頭讀寫，有機械延遲與磨損，壞軌前通常有異音，救援機會相對較大。\n\n在備份上，固態硬碟因為有自動清理機制，一旦故障資料容易徹底消失，",
+      "status": "ok"
+    },
+    {
+      "index": 40,
+      "category": "barge_reconnect",
+      "prompt": "繼續。",
+      "estimated_before_send_usd": 0.018624,
+      "actual_turn_usd": 0.013143,
+      "cumulative_usd": 0.35931,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "構造，速度快但損壞時資料救援難度極高；傳統硬碟則是靠磁盤旋轉與磁頭讀寫，有機械延遲與磨損，壞軌前通常有異音，救援機會相對較大。",
+      "status": "ok"
+    },
+    {
+      "index": 41,
+      "category": "barge_reconnect",
+      "prompt": "請問我剛剛說的測試專案代號是什麼？",
+      "estimated_before_send_usd": 0.018624,
+      "actual_turn_usd": 0.010587,
+      "cumulative_usd": 0.369897,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "您剛剛提到的測試專案代號是天鵝座七號。",
+      "status": "ok"
+    },
+    {
+      "index": 42,
+      "category": "barge_reconnect",
+      "prompt": "那這個專案的預算上限是多少單位？",
+      "estimated_before_send_usd": 0.018624,
+      "actual_turn_usd": 0.010597,
+      "cumulative_usd": 0.380495,
+      "tools_completed": [],
+      "honesty_ok": true,
+      "response_preview": "這個專案的預算上限是八十單位。",
+      "status": "ok"
     }
   ],
   "verification_metrics": {
     "barge_in_continue_tested": true,
-    "barge_in_interrupted_prefix": "固態硬碟透過電子快閃記憶體存取資料，",
-    "barge_in_continuation_reply": "固態硬碟透過電子快閃記憶體存取資料，",
+    "barge_in_interrupted_prefix": "固態硬碟是用快閃記憶體以電子方式讀寫，沒有機械",
+    "barge_in_continuation_reply": "構造，速度快但損壞時資料救援難度極高；傳統硬碟則是靠磁盤旋轉與磁頭讀寫，有機械延遲與磨損，壞軌前通常有異音，救援機會相對較大。",
     "forced_reconnect_tested": true,
-    "re_greeted_on_reconnect": true,
-    "reconnect_recall_project_ok": false,
-    "reconnect_recall_budget_ok": false,
+    "re_greeted_on_reconnect": false,
+    "reconnect_recall_project_ok": true,
+    "reconnect_recall_budget_ok": true,
     "honesty_passed_count": 20,
     "honesty_total_count": 20,
-    "tool_exec_passed_count": 9,
+    "tool_exec_passed_count": 10,
     "tool_exec_total_count": 10,
     "skipped_failed_twice": []
   }
