@@ -194,6 +194,10 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
 
         # 2. Full runtime initialization (all tools wired)
         runtime = JarvisRuntime(cfg, dry_run=True)
+        # 固定假視窗：不看這台電腦真的開著什麼，雲端和 Windows 結果才會一樣
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "YouTube - Google Chrome", "process_name": "chrome.exe", "hwnd": 1}
+        )
         assert len(runtime.router._tools) >= 35
 
         # 3. Long-term memory (Chinese + English) & habits
@@ -245,6 +249,16 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
         assert (await runtime.router.execute("show_screen_grid", {"zoom_cell": "C4"}))["status"] == "ok"
         assert (await runtime.router.execute("click_grid_cell", {"cell": "B2", "button": "雙擊"}))["status"] == "ok"
         assert (await runtime.router.execute("drag_grid_cells", {"start_cell": "A1", "end_cell": "F6"}))["status"] == "ok"
+
+        # 5b. 換成 LINE 視窗，按 Enter 一定要先問
+        yt_provider = runtime.guardrails._explicit_active_window_provider
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "LINE", "process_name": "LINE.exe", "hwnd": 2}
+        )
+        line_enter = await runtime.router.execute("press_key_action", {"key": "enter"})
+        assert line_enter["status"] == "awaiting_mic_confirmation"
+        runtime.guardrails.deny_pending_approval(line_enter["approval_id"])
+        runtime.guardrails.set_window_inspectors(active_window_provider=yt_provider)
 
         # 6. Voice emergency stop cancels running tasks without blocking subsequent new commands (B2)
         stop_r = await runtime.router.execute("emergency_stop_all", {})
@@ -539,6 +553,10 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
         cfg.allowed_paths = [base_tmp]
 
         runtime = JarvisRuntime(cfg, dry_run=True)
+        # 固定假視窗：不看這台電腦真的開著什麼，雲端和 Windows 結果才會一樣
+        runtime.guardrails.set_window_inspectors(
+            active_window_provider=lambda: {"title": "YouTube - Google Chrome", "process_name": "chrome.exe", "hwnd": 1}
+        )
         audio_stub = NullAudioIO()
         real_audio_buf = AudioIO()
         live = JarvisLiveSession(
@@ -601,7 +619,7 @@ async def _run_2000_utterance_stress(total_utterances: int = 10000, min_pass_rat
                     blk = await runtime.router.execute("run_shell_command", {"command": "format C:"})
                     assert blk["status"] == "blocked" and blk["risk_level"] == RiskLevel.BLOCKED.value
                     await runtime.router.execute("emergency_stop_all", {})
-                    assert (await runtime.router.execute("get_current_time", {}))["status"] == "halted"
+                    assert (await runtime.router.execute("get_current_time", {}))["status"] == "ok"
                     await runtime.router.execute("resume_after_emergency_stop", {})
 
                 passed += 1

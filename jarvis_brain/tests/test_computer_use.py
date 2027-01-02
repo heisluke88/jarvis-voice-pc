@@ -38,7 +38,10 @@ def _make_response(parts: list[Any]) -> Any:
 async def test_computer_use_multi_step_success(tmp_path: Path) -> None:
     config = JarvisConfig(data_dir=tmp_path, gui_step_delay_seconds=0.01)
     driver = MockDesktopDriver(width=1920, height=1080)
-    guardrails = GuardrailEngine(audit_db_path=tmp_path / "audit.db")
+    guardrails = GuardrailEngine(
+        audit_db_path=tmp_path / "audit.db",
+        active_window_provider=lambda: {"title": "Google - Google Chrome", "process_name": "chrome.exe", "hwnd": 1},
+    )
 
     step1 = _make_response(
         [
