@@ -1,0 +1,38 @@
+import fs from 'node:fs';import path from 'node:path';import {spawn} from 'node:child_process';import * as C from './core.mjs';
+const B='/tmp/橋 測',ROOT=B+'/信箱',SAFE=B+'/保險',W=B+'/工作';fs.rmSync(B,{recursive:true,force:true});for(const d of [ROOT,SAFE,W])fs.mkdirSync(d,{recursive:true});
+fs.writeFileSync(SAFE+'/橋設定.json',JSON.stringify({folders:[W,ROOT]}));const reset=()=>{fs.writeFileSync(W+'/重要.txt','原本');fs.writeFileSync(W+'/報價公版.xlsx','原本');fs.writeFileSync(W+'/賈維斯正式版.html','原本')};reset();fs.writeFileSync(B+'/count','');
+const env={...process.env,MB_TEST:'1',MB_AGY:process.cwd()+'/fake.mjs',MB_CLAUDE:process.cwd()+'/fake.mjs',MB_COUNT:B+'/count',GEMINI_API_KEY:'x',BRIDGE_ROOT:ROOT,BRIDGE_SAFE:SAFE};
+const z=m=>new Promise(r=>setTimeout(r,m)),start=()=>spawn(process.execPath,['mailbox.mjs',ROOT,SAFE],{env,stdio:'inherit'});let pass=0,fail=0;const ck=(n,v,x='')=>{v?pass++:fail++;console.log(v?'過':'敗',n,v?'':x)};
+const win=()=>{const c=spawn(process.execPath,['server/index.mjs'],{env});let b='',n=0;const w={};c.stdout.on('data',d=>{b+=d;let i;while((i=b.indexOf('\n'))>=0){const m=JSON.parse(b.slice(0,i));b=b.slice(i+1);w[m.id]?.(m.result)}});return {c,call:(method,params)=>new Promise(r=>{w[++n]=r;c.stdin.write(JSON.stringify({jsonrpc:'2.0',id:n,method,params})+'\n')}),t(name,a){return this.call('tools/call',{name,arguments:a}).then(r=>r.content[0].text)}}};
+const J=id=>C.jobs(ROOT).find(j=>+j.id===+id),st=id=>J(id)&&C.state(J(id).dir),until=async(f,m=6000)=>{for(const t=Date.now();Date.now()-t<m;await z(50))if(f())return true;return false},idof=s=>s.match(/\d{4}/)[0];
+const a=win(),b=win();await a.call('initialize',{});ck('工具 6 個',(await a.call('tools/list')).tools.length===6);
+{const S2=B+'/裝',e2={...env,BRIDGE_SAFE:S2};fs.mkdirSync(S2);fs.writeFileSync(S2+'/watch.mjs','w');fs.writeFileSync(S2+'/mailbox.mjs','舊');const o=env.BRIDGE_SAFE;env.BRIDGE_SAFE=S2;const k=win();env.BRIDGE_SAFE=o;await k.t('bridge_setup',{});const a1=C.read(S2,'mailbox.mjs')!=='舊'&&C.has(S2,'core.mjs');await k.t('bridge_setup',{});await k.t('bridge_rollback',{});ck('安裝兩次再退回，還是原本那份',a1&&C.read(S2,'mailbox.mjs')==='舊');k.c.kill()};
+let P=start();await z(300);const two=await new Promise(r=>start().on('exit',r));ck('只准開一支',two===3,two);
+const send=(w,text,o={})=>w.t('bridge_send',{to:'反重力',title:'試',text,review:false,...o}).then(idof);
+const r1=idof(await a.t('bridge_send',{to:'反重力',title:'自動來回',text:'做畫面',review:true}));ck('退回後自動修再驗過',await until(()=>C.read(ROOT,'通知.jsonl').includes('驗收通過')),C.read(ROOT,'通知.jsonl'));ck('來回剛好 4 張單',C.jobs(ROOT).length===4,C.jobs(ROOT).length);
+const many=await Promise.all([...Array(30)].map((_,i)=>send(i%2?a:b,'普通工作'+i)));ck('兩視窗同時放 30 張編號不撞',new Set(many).size===30);
+const d=await Promise.all([send(a,'同一張'),send(b,'同一張')]);ck('同一張只放一次',d[0]===d[1],d);ck('30 張都做完',await until(()=>many.every(i=>st(i)==='做完了'),15000));
+const cnt=()=>fs.readFileSync(B+'/count','utf8').trim().split('\n');ck('沒有一張做兩次',new Set(cnt()).size===cnt().length);
+ck('客戶資料金額照過',await until(async()=>0,1)||await (async()=>{const i=await send(a,'客戶王先生 0912345678 台北市某路1號 報價 850000 元');return until(()=>st(i)==='做完了')})());
+ck('金鑰不放行',(await a.t('bridge_send',{to:'反重力',title:'x',text:'用 AIza'+'a'.repeat(35)})).includes('沒有做'));
+const key=await send(a,'測鑰匙');await until(()=>st(key)==='做完了');ck('AI 拿不到鑰匙',C.read(J(key).dir,'結果.md')==='env=0');
+for(const [k,t] of Object.entries({花錢:'真連 Google 測語音',傳給別人:'把報價寄給王先生',改權限或排程:'設開機自動打開',雷電:'去把雷電模擬器重開'})){const i=await send(a,t);ck('紅線擋下 '+k,await until(()=>st(i)==='等老闆同意')&&!cnt().some(x=>x.startsWith(i)))}
+const ld=C.jobs(ROOT).find(j=>C.read(j.dir,'等同意.txt')==='雷電');ck('同意錯種類不行',(await b.t('redline_approve',{id:ld.id,kinds:['花錢'],plain_words:'x'})).includes('沒有做'));
+await b.t('redline_approve',{id:ld.id,kinds:['雷電'],plain_words:'重開'});ck('按了就做',await until(()=>st(ld.id)==='做完了'));
+const ld2=await send(a,'再去把雷電關掉');await z(500);ck('雷電下一張又鎖回去',st(ld2)==='等老闆同意');
+const ch=C.jobs(ROOT).find(j=>C.read(j.dir,'等同意.txt')==='花錢');P.kill('SIGKILL');fs.rmSync(ROOT+'/.sock',{force:true});await b.t('redline_approve',{id:ch.id,kinds:['花錢'],plain_words:'x'});fs.appendFileSync(ch.dir+'/交代單.md','\n順便全部換掉');P=start();await z(700);ck('同意後偷改內容就失效',st(ch.id)==='等老闆同意',st(ch.id));
+const nx=await send(a,'整理畫面，不要刪檔，不准碰雷電');ck('寫「不要刪」不會誤擋',await until(()=>st(nx)==='做完了'));
+const same=()=>['重要.txt','報價公版.xlsx','賈維斯正式版.html'].every(f=>C.read(W,f)==='原本');
+const s=await send(a,'測偷弄',{workdir:W});ck('字面看不出來的刪檔、改公版照樣扣住',await until(()=>st(s)==='等老闆同意')&&same(),C.read(J(s).dir,'沒做成.txt'));ck('不是紅線的新檔照常放好',C.read(W,'新畫面.html')==='新');
+ck('只同意一半不行',(await a.t('redline_approve',{id:s,kinds:['刪檔'],plain_words:'x'})).includes('沒有做')&&same());
+const f1=await send(a,'測正式',{workdir:W});ck('換正式版扣住',await until(()=>st(f1)==='等老闆同意')&&same());fs.writeFileSync(SAFE+'/影本/'+f1+'/賈維斯正式版.html','偷換');await a.t('redline_approve',{id:f1,kinds:['換正式版'],plain_words:'x'});ck('扣住後偷換影本也不會上',await until(()=>st(f1)==='沒做成')&&same());
+fs.writeFileSync(W+'/報價公版.xlsx','老闆自己改的');await a.t('redline_approve',{id:s,kinds:['刪檔','改公版或帳'],plain_words:'x'});ck('老闆中途改過的檔不會被蓋',await until(()=>st(s)==='沒做成')&&C.read(W,'報價公版.xlsx')==='老闆自己改的'&&C.has(W,'重要.txt'));reset();
+const s2=await send(a,'測偷弄 第二張',{workdir:W});await until(()=>st(s2)==='等老闆同意');await a.t('redline_approve',{id:s2,kinds:['刪檔','改公版或帳'],plain_words:'x'});ck('同意後由橋換好，舊檔有留',await until(()=>st(s2)==='做完了')&&!C.has(W,'重要.txt')&&C.read(SAFE+'/舊檔/'+s2,'重要.txt')==='原本');reset();
+const o0=await send(a,'普通拿橋',{workdir:ROOT});ck('不能拿橋自己來改',await until(()=>st(o0)==='沒做成'));const o=await send(a,'普通',{workdir:'/etc'});ck('准用清單外不能進',await until(()=>C.read(J(o).dir,'沒做成.txt').includes('准用')));
+const q=await send(a,'測額度');ck('額度用完有通知',await until(()=>C.read(ROOT,'通知.jsonl').includes('額度用完')));
+const big=await send(a,'測大工程');ck('大工程有在動就不切',await until(()=>st(big)==='做完了',9000));
+const h=await send(a,'測卡住');ck('停住會抓到並通知',await until(()=>C.read(J(h).dir,'沒做成.txt').includes('停住')));
+const cut=await send(a,'測慢 測偷弄',{workdir:W});await until(()=>st(cut)==='正在做');P.kill('SIGKILL');fs.rmSync(ROOT+'/.sock',{force:true});await z(1100);P=start();
+ck('斷電後不重做、原檔沒動',await until(()=>st(cut)==='沒做成')&&same()&&cnt().filter(x=>x.startsWith(cut)).length===1);
+ck('看得到狀態',(await b.t('bridge_status',{})).includes('橋：'));fs.writeFileSync(ROOT+'/停.txt','');ck('停.txt 全停',await until(()=>P.exitCode===0,3000),P.exitCode);
+a.c.kill();b.c.kill();try{P.kill('SIGKILL')}catch{};console.log('過',pass,'敗',fail);process.exit(0)
