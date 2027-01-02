@@ -171,9 +171,10 @@ def test_live_test_budget_guard_fake_ledger_all_circuit_breakers(tmp_path: Path)
     with pytest.raises(LiveTestLockedError):
         g_rerun.assert_can_connect()
 
-    # 5. Missing / uncomputable usage_metadata (`算不出金額`) halts & locks immediately!
+    # 5. Missing / uncomputable usage_metadata (`算不出金額`) charges pre-send estimate (> 0, NEVER 0) & halts!
     g_nan = LiveTestBudgetGuard(allow_live=True, approved_usd=1.0, approval_phrase="開始真測")
     est = g_nan.pre_send_gate("測試無帳單回傳")
+    g_nan.mark_sentence_dispatched(category="honesty", prompt="測試無帳單回傳", estimated_usd=est)
     with pytest.raises(LiveTestLockedError):
         g_nan.record_completed_sentence(
             category="honesty",
@@ -182,6 +183,22 @@ def test_live_test_budget_guard_fake_ledger_all_circuit_breakers(tmp_path: Path)
             usage_metadata=None,
         )
     assert g_nan.locked_permanently is True
+    assert g_nan.sentences_sent == 1
+    assert g_nan.spent_usd == pytest.approx(est, rel=1e-6)
+    assert g_nan.spent_usd > 0.0
+    assert g_nan.entries[-1].actual_turn_usd == pytest.approx(est, rel=1e-6)
+
+    # 5b (`15:42 #2 & #3`). Post-send timeout/error charges pre-send estimate (> 0, NEVER 0) & scrubs any key token!
+    g_post_err = LiveTestBudgetGuard(allow_live=True, approved_usd=1.0, approval_phrase="開始真測")
+    est_err = g_post_err.pre_send_gate("測試送出後逾時")
+    g_post_err.mark_sentence_dispatched(category="honesty", prompt="測試送出後逾時", estimated_usd=est_err)
+    g_post_err.record_error_and_halt(TimeoutError("ws timeout url?key=dummy_secret_value"))
+    assert g_post_err.locked_permanently is True
+    assert g_post_err.sentences_sent == 1
+    assert g_post_err.spent_usd == pytest.approx(est_err, rel=1e-6)
+    assert g_post_err.spent_usd > 0.0
+    assert g_post_err.entries[-1].actual_turn_usd == pytest.approx(est_err, rel=1e-6)
+    assert "dummy_secret_value" not in g_post_err.halt_reason
 
     # 6. Full 35-sentence fake-ledger simulation within $1.00 cap -> records all 35 itemized entries & locks at end!
     g_35 = LiveTestBudgetGuard(

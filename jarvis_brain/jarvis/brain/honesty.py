@@ -227,15 +227,26 @@ class LiveTestBudgetGuard:
         self.halt_reason: str = ""
         self.entries: list[SentenceCostEntry] = []
         self._observed_turn_costs: list[float] = []
+        self._in_flight_sentence: tuple[str, str, float] | None = None
 
         if self.lockfile_path and self.lockfile_path.exists():
             self.locked_permanently = True
             self.halt_reason = "single_run_lockfile_present"
 
+    @staticmethod
+    def _sanitize_reason(raw: str) -> str:
+        """Scrub any API-key-like token so secrets NEVER enter logs, lockfiles, or JSON reports."""
+        if not raw:
+            return ""
+        cleaned = re.sub(r"(?:AIza|AQ\.)[A-Za-z0-9_\-\.]{10,}", "[REDACTED_KEY]", raw)
+        cleaned = re.sub(r"(key=)[^&\s\"']+", r"\1[REDACTED_KEY]", cleaned, flags=re.IGNORECASE)
+        return cleaned
+
     def _trip_lock(self, reason: str) -> None:
         self.locked_permanently = True
+        safe_reason = self._sanitize_reason(reason)
         if not self.halt_reason:
-            self.halt_reason = reason
+            self.halt_reason = safe_reason
         if self.lockfile_path is not None:
             try:
                 self.lockfile_path.parent.mkdir(parents=True, exist_ok=True)
@@ -291,6 +302,53 @@ class LiveTestBudgetGuard:
             )
         return est_usd
 
+    def mark_sentence_dispatched(self, *, category: str, prompt: str, estimated_usd: float) -> None:
+        """Mark a sentence as transmitted so any subsequent timeout/error/missing metadata charges `estimated_usd` (> 0)."""
+        charge_floor = max(float(estimated_usd), self.conservative_turn_floor_usd)
+        self._in_flight_sentence = (str(category), str(prompt), charge_floor)
+
+    def _charge_estimated_and_halt(
+        self,
+        *,
+        category: str,
+        prompt: str,
+        estimated_usd: float,
+        reason_code: str,
+        response_text: str = "",
+        tools_completed: Iterable[str] = (),
+        honesty_ok: bool = True,
+    ) -> None:
+        """Book the pre-send estimated USD (> 0, NEVER 0) into `spent_usd` when a sent sentence errors/times out/lacks metadata."""
+        in_flight = self._in_flight_sentence
+        self._in_flight_sentence = None
+        charge_usd = max(
+            float(estimated_usd or 0.0),
+            in_flight[2] if in_flight is not None else 0.0,
+            self.conservative_turn_floor_usd,
+        )
+        eff_cat = category or (in_flight[0] if in_flight is not None else "unknown")
+        eff_prompt = prompt or (in_flight[1] if in_flight is not None else "(dispatched_sentence)")
+        safe_reason = self._sanitize_reason(reason_code)
+
+        self.sentences_sent += 1
+        self.spent_usd += charge_usd
+        self._observed_turn_costs.append(charge_usd)
+        self.entries.append(
+            SentenceCostEntry(
+                index=self.sentences_sent,
+                category=eff_cat,
+                prompt=eff_prompt,
+                estimated_before_send_usd=charge_usd,
+                actual_turn_usd=charge_usd,
+                cumulative_usd=self.spent_usd,
+                tools_completed=list(tools_completed),
+                honesty_ok=honesty_ok,
+                response_preview=(response_text or "")[:120],
+                status=f"charged_pre_send_estimate:{safe_reason[:96]}",
+            )
+        )
+        self._trip_lock(safe_reason[:160])
+
     def record_completed_sentence(
         self,
         *,
@@ -302,10 +360,20 @@ class LiveTestBudgetGuard:
         tools_completed: Iterable[str] = (),
         honesty_ok: bool = True,
     ) -> SentenceCostEntry:
-        """Compute exact turn USD from `usage_metadata`; halt immediately if missing/zero/NaN or cap reached."""
+        """Compute exact turn USD from `usage_metadata`; if missing/zero/NaN, charge `estimated_usd` (> 0) and halt."""
         if usage_metadata is None:
-            self._trip_lock("uncomputable_cost_missing_usage_metadata")
-            raise LiveTestLockedError("無法計算本句金額（未收到 usage_metadata），依規定立即停止並斷線。")
+            self._charge_estimated_and_halt(
+                category=category,
+                prompt=prompt,
+                estimated_usd=estimated_usd,
+                reason_code="uncomputable_cost_missing_usage_metadata",
+                response_text=response_text,
+                tools_completed=tools_completed,
+                honesty_ok=honesty_ok,
+            )
+            raise LiveTestLockedError(
+                "無法計算本句實際金額（未收到 usage_metadata），已將送出前估價計入累計並立即停止斷線。"
+            )
 
         text_in = 0
         audio_in = 0
@@ -339,9 +407,20 @@ class LiveTestBudgetGuard:
             audio_out_tokens=audio_out,
         )
         if actual_usd <= 0.0 or math.isnan(actual_usd) or math.isinf(actual_usd):
-            self._trip_lock("uncomputable_cost_zero_or_nan")
-            raise LiveTestLockedError(f"算不出有效金額（actual_usd={actual_usd}），依規定立即停止並斷線。")
+            self._charge_estimated_and_halt(
+                category=category,
+                prompt=prompt,
+                estimated_usd=estimated_usd,
+                reason_code="uncomputable_cost_zero_or_nan",
+                response_text=response_text,
+                tools_completed=tools_completed,
+                honesty_ok=honesty_ok,
+            )
+            raise LiveTestLockedError(
+                f"算不出有效金額（actual_usd={actual_usd}），已將送出前估價計入累計並立即停止斷線。"
+            )
 
+        self._in_flight_sentence = None
         self.sentences_sent += 1
         self.spent_usd += actual_usd
         self._observed_turn_costs.append(actual_usd)
@@ -369,21 +448,25 @@ class LiveTestBudgetGuard:
             self._trip_lock("completed_all_approved_sentences")
         return entry
 
-    def record_error_and_halt(self, exc: BaseException, *, prompt: str = "", category: str = "") -> None:
-        """Trip permanent lock immediately on any exception or abnormal disconnect (`程式出錯、連線異常也一律停`)."""
-        reason = f"error_halt:{type(exc).__name__}:{exc}"
-        if prompt:
-            self.entries.append(
-                SentenceCostEntry(
-                    index=self.sentences_sent + 1,
-                    category=category,
-                    prompt=prompt,
-                    estimated_before_send_usd=0.0,
-                    actual_turn_usd=0.0,
-                    cumulative_usd=self.spent_usd,
-                    status=reason[:120],
-                )
+    def record_error_and_halt(
+        self,
+        exc: BaseException,
+        *,
+        prompt: str = "",
+        category: str = "",
+        estimated_usd: float = 0.0,
+        sentence_dispatched: bool = False,
+    ) -> None:
+        """Trip permanent lock immediately on error/timeout; if a sentence was already sent, charge pre-send estimate (> 0)."""
+        reason = self._sanitize_reason(f"error_halt:{type(exc).__name__}:{exc}")
+        if sentence_dispatched or self._in_flight_sentence is not None or estimated_usd > 0.0:
+            self._charge_estimated_and_halt(
+                category=category,
+                prompt=prompt,
+                estimated_usd=estimated_usd,
+                reason_code=reason,
             )
+            return
         self._trip_lock(reason[:160])
 
     def finish_run(self) -> dict[str, Any]:

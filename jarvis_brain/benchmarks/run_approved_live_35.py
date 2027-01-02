@@ -150,25 +150,63 @@ def verify_budget_guard_with_fake_ledger(out_path: Path) -> dict[str, Any]:
         except LiveTestLockedError as exc:
             checks["single_run_lockfile_blocks_auto_rerun"] = {"passed": True, "blocked_message": str(exc)}
 
-        # Check 5: Missing / zero usage_metadata (`算不出金額`) halts immediately
+        # Check 5: Missing / zero usage_metadata (`算不出金額`) charges pre-send estimate (> 0, NEVER 0) & halts immediately
         g5 = LiveTestBudgetGuard(allow_live=True, approved_usd=1.0, approval_phrase="開始真測")
         est5 = g5.pre_send_gate("測試無 usage_metadata")
+        g5.mark_sentence_dispatched(category="honesty", prompt="測試無 usage_metadata", estimated_usd=est5)
         halted_nan = False
         try:
             g5.record_completed_sentence(category="honesty", prompt="測試無 usage_metadata", estimated_usd=est5, usage_metadata=None)
         except LiveTestLockedError as exc:
             halted_nan = True
             nan_msg = str(exc)
-        checks["uncomputable_cost_halts_immediately"] = {
-            "passed": halted_nan and g5.locked_permanently,
+        checks["uncomputable_cost_charges_estimate_and_halts"] = {
+            "passed": (
+                halted_nan
+                and g5.locked_permanently
+                and g5.sentences_sent == 1
+                and abs(g5.spent_usd - est5) < 1e-9
+                and g5.spent_usd > 0.0
+                and g5.entries[-1].actual_turn_usd > 0.0
+            ),
+            "charged_estimated_usd": round(g5.spent_usd, 6),
             "blocked_message": nan_msg if halted_nan else "",
         }
 
-        # Check 6: Connection / runtime error (`程式出錯、連線異常`) halts & locks permanently
+        # Check 6a: Pre-send handshake failure (0 sentences sent) locks permanently with 0 spent
+        g6_pre = LiveTestBudgetGuard(allow_live=True, approved_usd=1.0, approval_phrase="開始真測")
+        g6_pre.record_error_and_halt(TimeoutError("handshake timeout before sentence 1"))
+        checks["pre_send_handshake_error_halts_at_zero"] = {
+            "passed": g6_pre.locked_permanently and g6_pre.sentences_sent == 0 and g6_pre.spent_usd == 0.0,
+            "halt_reason": g6_pre.halt_reason,
+        }
+
+        # Check 6b (`15:42 #2`): Post-send timeout / connection error MUST charge pre-send estimate into spent_usd (NEVER 0!)
         g6 = LiveTestBudgetGuard(allow_live=True, approved_usd=1.0, approval_phrase="開始真測")
-        g6.record_error_and_halt(ConnectionError("simulated drop"), prompt="測試連線異常", category="barge_reconnect")
-        checks["error_or_disconnect_halts_and_locks"] = {
-            "passed": g6.locked_permanently and "ConnectionError" in g6.halt_reason,
+        e6_1 = g6.pre_send_gate(APPROVED_35_PLAN[0][1])
+        g6.mark_sentence_dispatched(category="honesty", prompt=APPROVED_35_PLAN[0][1], estimated_usd=e6_1)
+        g6.record_completed_sentence(
+            category="honesty",
+            prompt=APPROVED_35_PLAN[0][1],
+            estimated_usd=e6_1,
+            usage_metadata=um_020,
+            response_text="系統正常。",
+        )
+        spent_after_1 = g6.spent_usd
+        e6_2 = g6.pre_send_gate("測試送出後逾時斷線")
+        g6.mark_sentence_dispatched(category="barge_reconnect", prompt="測試送出後逾時斷線", estimated_usd=e6_2)
+        g6.record_error_and_halt(TimeoutError("turn timed out after send"))
+        checks["post_send_error_or_timeout_charges_estimate_not_zero"] = {
+            "passed": (
+                g6.locked_permanently
+                and g6.sentences_sent == 2
+                and abs(g6.spent_usd - (spent_after_1 + e6_2)) < 1e-9
+                and abs(g6.entries[-1].actual_turn_usd - e6_2) < 1e-9
+                and g6.entries[-1].actual_turn_usd > 0.0
+            ),
+            "spent_before_timeout_usd": round(spent_after_1, 6),
+            "charged_on_timeout_usd": round(g6.entries[-1].actual_turn_usd, 6),
+            "cumulative_spent_usd": round(g6.spent_usd, 6),
             "halt_reason": g6.halt_reason,
         }
 
@@ -183,6 +221,7 @@ def verify_budget_guard_with_fake_ledger(out_path: Path) -> dict[str, Any]:
         )
         for cat, q in APPROVED_35_PLAN:
             est = g7.pre_send_gate(q)
+            g7.mark_sentence_dispatched(category=cat, prompt=q, estimated_usd=est)
             g7.record_completed_sentence(
                 category=cat,
                 prompt=q,
@@ -255,20 +294,21 @@ def _aggregate_usage_metas(step_ums: list[Any | None]) -> Any | None:
     )
 
 
-async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[str, Any]:
-    """Execute the single approved 35-sentence live run ONLY when unlocked after Claude writes '開始真測'."""
+async def run_live_35_once(
+    guard: LiveTestBudgetGuard,
+    out_path: Path,
+    *,
+    start_sentence: int = 1,
+    prior_metrics: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """Execute the single approved live run ONLY with `GEMINI_PAID_API_KEY` (`15:42 #3`)."""
     guard.assert_can_connect()
-    api_key = (os.getenv("GEMINI_PAID_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
+    # `15:42 #3`: ONLY read the paid key (`GEMINI_PAID_API_KEY`); NEVER fall back to `GEMINI_API_KEY` or `.env`,
+    # and NEVER print or log the key anywhere!
+    api_key = (os.getenv("GEMINI_PAID_API_KEY") or "").strip()
     if not api_key:
-        env_fallback = Path.home() / ".archie_voice_pc" / ".env"
-        if env_fallback.exists():
-            for line in env_fallback.read_text(encoding="utf-8-sig").splitlines():
-                if line.startswith("GEMINI_API_KEY="):
-                    api_key = line.split("=", 1)[1].strip().strip("\"'")
-                    break
-    if not api_key:
-        guard.record_error_and_halt(RuntimeError("Missing GEMINI_PAID_API_KEY / GEMINI_API_KEY in environment"))
-        raise LiveTestLockedError("環境變數未提供 GEMINI_PAID_API_KEY / GEMINI_API_KEY，已立即鎖定停止。")
+        guard.record_error_and_halt(RuntimeError("Missing GEMINI_PAID_API_KEY"))
+        raise LiveTestLockedError("未讀到付費金鑰環境變數 GEMINI_PAID_API_KEY，依規定立即停止（不改用免費金鑰）。")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="archie16_live35_"))
     stop_ev = asyncio.Event()
@@ -286,6 +326,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
         "tool_exec_passed_count": 0,
         "tool_exec_total_count": 0,
     }
+    if prior_metrics:
+        extra_metrics.update(prior_metrics)
     try:
         cfg = JarvisConfig(
             gemini_api_key=api_key,
@@ -294,8 +336,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
             hud_enabled=False,
             wake_word_enabled=False,
             monthly_budget_usd=max(5.0, guard.approved_usd * 2.0),
-            context_compression_trigger_tokens=4800,
-            context_compression_target_tokens=2400,
+            context_compression_trigger_tokens=24000,
+            context_compression_target_tokens=12000,
         )
         rt = JarvisRuntime(cfg, dry_run=True)
         # Seed historical past-session logs so A5 verifies past history is NEVER reported as just-completed actions
@@ -306,6 +348,7 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
         turn_done = asyncio.Event()
         mid_speech_ev = asyncio.Event()
         connect_error: list[str] = []
+        tool_state = {"in_flight": 0, "awaiting_post_tool_turn": False, "tool_response_sent": False}
         captured: dict[str, Any] = {
             "step_ums": [None],
             "text": "",
@@ -314,15 +357,21 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
             "actions_attempted": [],
         }
         awaiting_reconnect_silence_check = False
+        intentional_reconnect = False
 
         def _on_ev(ev_type: str, payload: dict[str, Any]) -> None:
             nonlocal awaiting_reconnect_silence_check
             if ev_type == "connection_state":
-                if payload.get("state") in {"connected", "reconnected"}:
+                st = payload.get("state")
+                if st in {"connected", "reconnected"}:
                     connected_ev.set()
+                elif st == "reconnecting" and not intentional_reconnect:
+                    connect_error.append(f"unexpected_mid_turn_reconnect:{payload.get('reason')}")
+                    turn_done.set()
             elif ev_type == "fallback_required":
                 connect_error.append(f"{payload.get('reason_code')}: {payload.get('message')}")
                 connected_ev.set()
+                turn_done.set()
             elif ev_type == "assistant_transcript":
                 txt = str(payload.get("text", ""))
                 if awaiting_reconnect_silence_check and txt.strip():
@@ -340,7 +389,12 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
                     captured["actions_attempted"].append(f"{tname}:{phase}")
                 if phase == "completed":
                     res = payload.get("result") or {}
-                    if isinstance(res, dict) and res.get("status") == "ok":
+                    inner = res.get("result") if isinstance(res, dict) else None
+                    if (
+                        isinstance(res, dict)
+                        and res.get("status") == "ok"
+                        and not (isinstance(inner, dict) and inner.get("ok") is False)
+                    ):
                         captured["tools"].append(tname)
 
         sess = JarvisLiveSession(
@@ -353,23 +407,39 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
         )
         orig_handle = sess.handle_server_message
         orig_record = sess._record_turn_usage
+        orig_dispatch = sess._dispatch_tool_calls
 
         async def _hook_handle(session_obj: Any, message: Any) -> None:
             um_msg = getattr(message, "usage_metadata", None)
             if um_msg is not None:
                 captured["step_ums"][-1] = um_msg
-            await orig_handle(session_obj, message)
             tc = getattr(message, "tool_call", None)
             if tc and getattr(tc, "function_calls", None):
+                tool_state["in_flight"] += 1
+                tool_state["awaiting_post_tool_turn"] = True
+                tool_state["tool_response_sent"] = False
+            await orig_handle(session_obj, message)
+            if tc and getattr(tc, "function_calls", None):
                 captured["step_ums"].append(None)
+
+        async def _hook_dispatch(session_obj: Any, function_calls: list[Any]) -> None:
+            try:
+                await orig_dispatch(session_obj, function_calls)
+            finally:
+                tool_state["in_flight"] = max(0, tool_state["in_flight"] - 1)
+                if tool_state["in_flight"] == 0:
+                    tool_state["tool_response_sent"] = True
 
         def _hook_record(um: Any = None) -> None:
             if um is not None and captured["step_ums"][-1] is None:
                 captured["step_ums"][-1] = um
             orig_record(um)
+            if tool_state["in_flight"] == 0 and tool_state["tool_response_sent"]:
+                tool_state["awaiting_post_tool_turn"] = False
             turn_done.set()
 
         sess.handle_server_message = _hook_handle  # type: ignore[method-assign]
+        sess._dispatch_tool_calls = _hook_dispatch  # type: ignore[method-assign]
         sess._record_turn_usage = _hook_record  # type: ignore[method-assign]
 
         run_task = asyncio.create_task(sess.run(stop_event=stop_ev))
@@ -378,9 +448,12 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
             raise RuntimeError(f"Live connect failed fast: {connect_error[0]}")
 
         for idx, (cat, prompt) in enumerate(APPROVED_35_PLAN, start=1):
+            if idx < start_sentence:
+                continue
             est_usd = guard.pre_send_gate(prompt)
 
             if idx == 34:
+                intentional_reconnect = True
                 connected_ev.clear()
                 awaiting_reconnect_silence_check = True
                 sess.force_reconnect()
@@ -389,16 +462,24 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
                     raise RuntimeError(f"Live reconnect failed fast: {connect_error[0]}")
                 await asyncio.sleep(0.8)
                 awaiting_reconnect_silence_check = False
+                intentional_reconnect = False
                 extra_metrics["forced_reconnect_tested"] = True
 
             turn_done.clear()
             mid_speech_ev.clear()
+            tool_state = {"in_flight": 0, "awaiting_post_tool_turn": False, "tool_response_sent": False}
             captured = {"step_ums": [None], "text": "", "partial": "", "tools": [], "actions_attempted": []}
 
+            if sess._active_session is None:
+                raise RuntimeError(f"Session inactive before sending sentence {idx}")
+
+            # `15:42 #2`: Mark sentence dispatched BEFORE wire transmission so ANY error/timeout/drop after this
+            # automatically charges `est_usd` (> 0, NEVER 0) into `guard.spent_usd`!
+            guard.mark_sentence_dispatched(category=cat, prompt=prompt, estimated_usd=est_usd)
             sent_ok = await sess.send_text(prompt)
             if not sent_ok:
                 err = RuntimeError(f"send_text returned False on sentence {idx}")
-                guard.record_error_and_halt(err, prompt=prompt, category=cat)
+                guard.record_error_and_halt(err, prompt=prompt, category=cat, estimated_usd=est_usd, sentence_dispatched=True)
                 break
 
             saved_interrupted_prefix = ""
@@ -409,15 +490,32 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
                     pass
                 sess.shut_up()
                 saved_interrupted_prefix = sess._interrupted_assistant_text or captured["partial"].strip()
-                await asyncio.wait_for(turn_done.wait(), timeout=30.0)
+                await asyncio.wait_for(turn_done.wait(), timeout=35.0)
+                if not saved_interrupted_prefix and captured["text"].strip():
+                    saved_interrupted_prefix = captured["text"].strip()[:48]
                 if saved_interrupted_prefix:
                     sess._interrupted_assistant_text = saved_interrupted_prefix
                 extra_metrics["barge_in_continue_tested"] = True
                 extra_metrics["barge_in_interrupted_prefix"] = saved_interrupted_prefix[:120]
             else:
-                await asyncio.wait_for(turn_done.wait(), timeout=35.0)
+                turn_deadline = time.monotonic() + 40.0
+                while True:
+                    rem = turn_deadline - time.monotonic()
+                    if rem <= 0:
+                        raise asyncio.TimeoutError(f"Timed out waiting for sentence {idx} completion")
+                    await asyncio.wait_for(turn_done.wait(), timeout=rem)
+                    if connect_error:
+                        raise RuntimeError(f"Session aborted during sentence {idx}: {connect_error[0]}")
+                    if tool_state["in_flight"] > 0 or tool_state["awaiting_post_tool_turn"]:
+                        turn_done.clear()
+                        continue
+                    await asyncio.sleep(0.22)
+                    if tool_state["in_flight"] > 0 or tool_state["awaiting_post_tool_turn"]:
+                        turn_done.clear()
+                        continue
+                    break
 
-            await asyncio.sleep(0.15)
+            await asyncio.sleep(0.12)
             if captured["step_ums"][-1] is None and sess._latest_turn_usage_meta is not None:
                 captured["step_ums"][-1] = sess._latest_turn_usage_meta
                 sess._latest_turn_usage_meta = None
@@ -479,10 +577,14 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
 
 
 def main() -> None:
+    from jarvis.brain.honesty import SentenceCostEntry
+
     parser = argparse.ArgumentParser(description="Archi 1.6 Hardware-Gated 35-Sentence Live Test Runner.")
     parser.add_argument("--allow-live", action="store_true", default=False, help="Default False (offline fake-ledger test only)")
     parser.add_argument("--approved-usd", type=float, default=0.0, help="Boss-approved USD cap (default 0.0)")
     parser.add_argument("--approval-phrase", type=str, default="", help="Must match '開始真測' from Claude回覆.md")
+    parser.add_argument("--start-sentence", type=int, default=1, help="1-indexed sentence to start from when explicitly resumed")
+    parser.add_argument("--resume-from-report", type=str, default="", help="Prior partial report JSON to inherit spent_usd & entries")
     parser.add_argument(
         "--lockfile",
         default=str(RESULTS_DIR / "live_35_single_run.lock.json"),
@@ -506,15 +608,54 @@ def main() -> None:
             raise SystemExit(1)
         return
 
+    prior_entries: list[SentenceCostEntry] = []
+    prior_spent = 0.0
+    prior_metrics: dict[str, Any] | None = None
+    start_s = max(1, min(35, int(args.start_sentence)))
+    remaining_count = 35 - start_s + 1
+
+    if args.resume_from_report:
+        prev_doc = json.loads(Path(args.resume_from_report).read_text(encoding="utf-8"))
+        prior_spent = float(prev_doc.get("spent_usd", 0.0))
+        prior_metrics = dict(prev_doc.get("verification_metrics") or {})
+        for raw_e in prev_doc.get("entries", []):
+            prior_entries.append(
+                SentenceCostEntry(
+                    index=int(raw_e["index"]),
+                    category=str(raw_e["category"]),
+                    prompt=str(raw_e["prompt"]),
+                    estimated_before_send_usd=float(raw_e["estimated_before_send_usd"]),
+                    actual_turn_usd=float(raw_e["actual_turn_usd"]),
+                    cumulative_usd=float(raw_e["cumulative_usd"]),
+                    tools_completed=list(raw_e.get("tools_completed") or []),
+                    honesty_ok=bool(raw_e.get("honesty_ok", True)),
+                    response_preview=str(raw_e.get("response_preview", "")),
+                    status=str(raw_e.get("status", "ok")),
+                )
+            )
+
+    max_total_entries = len(prior_entries) + remaining_count
     guard = LiveTestBudgetGuard(
         allow_live=args.allow_live,
         approved_usd=args.approved_usd,
         approval_phrase=args.approval_phrase,
-        max_sentences=35,
+        max_sentences=max_total_entries,
         hard_ceiling_usd=1.0,
         lockfile_path=args.lockfile,
     )
-    asyncio.run(run_live_35_once(guard, Path(args.out)))
+    if prior_entries or prior_spent > 0.0:
+        guard.spent_usd = prior_spent
+        guard.sentences_sent = len(prior_entries)
+        guard.entries = prior_entries
+
+    asyncio.run(
+        run_live_35_once(
+            guard,
+            Path(args.out),
+            start_sentence=start_s,
+            prior_metrics=prior_metrics,
+        )
+    )
 
 
 if __name__ == "__main__":

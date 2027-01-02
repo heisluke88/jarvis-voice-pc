@@ -1,5 +1,5 @@
 {
-  "generated_at_utc": "2027-01-02T07:39:10Z",
+  "generated_at_utc": "2027-01-02T07:56:34Z",
   "real_google_connections_made": 0,
   "real_google_usd_spent": 0.0,
   "all_gate_checks_passed": true,
@@ -29,13 +29,21 @@
       "passed": true,
       "blocked_message": "真測開關已鎖定（原因：single_run_lockfile_present），禁止自動重測或自行加錢。"
     },
-    "uncomputable_cost_halts_immediately": {
+    "uncomputable_cost_charges_estimate_and_halts": {
       "passed": true,
-      "blocked_message": "無法計算本句金額（未收到 usage_metadata），依規定立即停止並斷線。"
+      "charged_estimated_usd": 0.012,
+      "blocked_message": "無法計算本句實際金額（未收到 usage_metadata），已將送出前估價計入累計並立即停止斷線。"
     },
-    "error_or_disconnect_halts_and_locks": {
+    "pre_send_handshake_error_halts_at_zero": {
       "passed": true,
-      "halt_reason": "error_halt:ConnectionError:simulated drop"
+      "halt_reason": "error_halt:TimeoutError:handshake timeout before sentence 1"
+    },
+    "post_send_error_or_timeout_charges_estimate_not_zero": {
+      "passed": true,
+      "spent_before_timeout_usd": 0.01935,
+      "charged_on_timeout_usd": 0.022252,
+      "cumulative_spent_usd": 0.041603,
+      "halt_reason": "error_halt:TimeoutError:turn timed out after send"
     },
     "full_35_sentence_fake_ledger_simulation": {
       "passed": true,
