@@ -10,7 +10,7 @@ const TOOLS=[
  tool('bridge_file','讀一張單影本裡的一個文字檔，驗收時用。不給 path 就列出檔名。',{id:S,path:S,offset:{type:'number'}},['id'],true),
  tool('bridge_take','這個視窗接走一張還沒人做的 Claude 單。接到後做完要用 bridge_finish 交回。',{id:S},['id']),
  tool('bridge_finish','交回這個視窗接走的單。',{id:S,token:S,result:S},['id','token','result']),
- tool('redline_approve','老闆同意一張等同意的單。先把 bridge_read 裡「等同意」的內容原樣告訴老闆，老闆唸出手機驗證器的 6 位數才能用。不可以自己猜。',{id:S,code:S},['id','code'],false,true),
+ tool('redline_approve','老闆不在電腦前時用：先把 bridge_read 裡「等同意」的內容原樣告訴老闆（單號、種類、全部內容），老闆唸出手機驗證器的 6 位數才能用。kinds 要跟那張單一樣。不可以自己猜。老闆在電腦前時，橋會自己跳視窗，不用這個。',{id:S,kinds:{type:'array',items:{type:'string',enum:C.RED}},code:S},['id','kinds','code'],false,true),
  tool('bridge_setup','把電腦裡原本的信箱小程式換成新版（會留舊的），並在電腦上打開一頁讓老闆用手機掃。只在老闆說要裝時用。',{},[],false,true),
  tool('bridge_rollback','把小程式換回舊版。',{},[],false,true)];
 const at=id=>C.find(ROOT,id),sl=m=>new Promise(r=>setTimeout(r,m));
@@ -32,7 +32,7 @@ const DO={bridge_send:a=>{const j=C.create(ROOT,{...a,from:'視窗'},C.json(SAFE
  bridge_file:a=>{const j=at(a.id),p=C.json(j.dir,'設定.json',{}).parent,d=F.desk(SAFE,p&&j.side==='Claude'?at(p):j),L=F.list(d);if(!a.path)return [...L.values()].map(v=>v.f).slice(0,500).join('\n')||'沒有檔案';const v=[...L.values()].find(x=>x.f===a.path.replace(/\\/g,'/'));if(!v)throw Error('影本裡沒有這個檔');const s=fs.readFileSync(v.p,'utf8');if(C.secret(s))throw Error('內容像有金鑰，不給看');const o=a.offset|0;return s.slice(o,o+60000)+(s.length>o+60000?`\n（還有，下一段 offset=${o+60000}）`:'')},
  bridge_take:a=>{const j=at(a.id);if(j.side!=='Claude'||C.state(j.dir)!=='排隊中')throw Error('這張現在不能接');if(C.json(j.dir,'設定.json',{}).workdir&&!C.json(j.dir,'設定.json',{}).parent)throw Error('要改檔的單不能由視窗接');const k=crypto.randomBytes(8).toString('hex');try{fs.writeFileSync(path.join(j.dir,'開工了.txt'),C.now()+' 視窗\n',{flag:'wx'})}catch{throw Error('已經有人接走了')}C.save(j.dir,'接走.json',{h:C.hash(k),t:Date.now()});return `接到 ${j.id}，交回用的 token：${k}\n`+DO.bridge_read(a)},
  bridge_finish:a=>{const j=at(a.id),w=C.json(j.dir,'接走.json',null);if(!w||w.h!==C.hash(a.token||'')||C.state(j.dir)!=='正在做')throw Error('這張不是你接走的');if(!a.result?.trim())throw Error('結果是空的');C.put(j.dir,'結果.md',a.result);C.put(j.dir,'交回.txt',C.now());return j.id+' 已交回'},
- redline_approve:a=>{const j=at(a.id),h=C.approve(SAFE,j,a.code);if(C.has(SAFE,'掃我.html'))fs.writeFileSync(path.join(SAFE,'掃我.html'),'已經掃過了，這頁失效');return `${j.id} 已同意：${h.kinds.join('、')}\n${h.say}\n只有這一張、只用一次。`},
+ redline_approve:a=>{const j=at(a.id),h=C.approve(SAFE,j,String(a.code||''),a.kinds);if(C.has(SAFE,'掃我.html'))fs.writeFileSync(path.join(SAFE,'掃我.html'),'已經掃過了，這頁失效');return `${j.id} 已同意：${h.kinds.join('、')}\n${h.say}\n只有這一張、只用一次。`},
  bridge_setup:async()=>{if(!C.has(SAFE,'watch.mjs'))throw Error('找不到原本的信箱小程式');busy();const pend=C.jobs(ROOT).filter(j=>C.state(j.dir)==='排隊中');if(pend.length)throw Error('有還沒做的舊單，先看過再裝：'+pend.map(j=>j.name));
   if(!C.has(SAFE,'舊版/清單.json')){const had=PRG.filter(f=>C.has(SAFE,f));fs.mkdirSync(path.join(SAFE,'舊版'),{recursive:true});for(const f of had)fs.copyFileSync(path.join(SAFE,f),path.join(SAFE,'舊版',f));C.save(SAFE,'舊版/清單.json',had)}
   const H=os.homedir(),ex=f=>fs.existsSync(f),par=path.dirname(path.resolve(ROOT)),c=claude();const conf={folders:[par!==path.parse(par).root?par:'',path.join(H,'iCloudDrive','報價資料夾')].filter(f=>f&&ex(f)),guarded:[path.join(H,'ChengYi-AI')].filter(ex).map(p=>({path:p,kind:'換正式版'})),claude:c,payKeys:['GEMINI_PAID_API_KEY'],maxPerHour:60};

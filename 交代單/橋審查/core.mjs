@@ -31,12 +31,15 @@ export function create(root,{to,title,text,from='',workdir='',review=true,parent
 // 同意＝老闆手機驗證器的 6 位數。鑰匙在橋自己的資料夾，反重力的隔離區看不到；AI 算不出來，用過就作廢
 export const key=safe=>{try{return fs.readFileSync(path.join(safe,'驗證.key'))}catch{throw Error('還沒設定手機驗證碼，紅線一律不放行')}};
 const mac=(safe,s)=>crypto.createHmac('sha256',key(safe)).update(s).digest('hex');
+// 電腦上那張視窗按了同意，由橋自己呼叫，視窗（MCP）傳不進這個值
+export const YES=Symbol('老闆在電腦上按了同意');
 export const quitWord=safe=>mac(safe,'quit');
 export function totp(k,step){const b=Buffer.alloc(8);b.writeBigUInt64BE(BigInt(step));const h=crypto.createHmac('sha1',k).update(b).digest(),o=h[19]&15;return String((h.readUInt32BE(o)&0x7fffffff)%1e6).padStart(6,'0')}
 function human(safe,code){return locked(safe,()=>{const k=key(safe),s=json(safe,'驗證.json',{last:0,bad:[]}),t=Date.now(),st=Math.floor(t/30000);s.bad=s.bad.filter(x=>t-x<6e5);if(s.bad.length>=5)throw Error('驗證碼錯太多次，10 分鐘後再試');
   const ok=[st-1,st,st+1].find(x=>x>s.last&&totp(k,x)===String(code).replace(/\s/g,''));if(ok===undefined){s.bad.push(t);save(safe,'驗證.json',s);throw Error('驗證碼不對或已經用過')}s.last=ok;save(safe,'驗證.json',s)})}
 const sign=(safe,j)=>mac(safe,[j.id,read(j.dir,'交代單.md'),read(j.dir,'設定.json'),read(safe,'扣住/'+j.id+'.json')].join('\0'));
+// 等同意的那一張，只認橋自己蓋的章；碼一次只准用在內容對得上的那張
 export const held=(safe,j)=>json(safe,'扣住/'+j.id+'.json',null);
-export function approve(safe,j,code){const h=held(safe,j);if(state(j.dir)!=='等老闆同意'||!h)throw Error('這張單現在不是在等同意');human(safe,code);save(safe,'同意/'+j.id+'.json',{kinds:h.kinds,m:sign(safe,j),at:Date.now()});return h}
+export function approve(safe,j,code,kinds){const h=held(safe,j);if(state(j.dir)!=='等老闆同意'||!h)throw Error('這張單現在不是在等同意');if(code!==YES){if([...(kinds||[])].sort().join()!==[...h.kinds].sort().join())throw Error('說的種類跟這張單不一樣，這張是：'+h.kinds.join('、'));human(safe,code)}save(safe,'同意/'+j.id+'.json',{kinds:h.kinds,m:sign(safe,j),at:Date.now()});return h}
 export function ticket(safe,j){const t=json(safe,'同意/'+j.id+'.json',null);try{return t&&t.m===sign(safe,j)&&Date.now()-t.at<864e5?t.kinds:null}catch{return null}}
 export const burn=(safe,j)=>{try{fs.renameSync(path.join(safe,'同意',j.id+'.json'),path.join(safe,'同意',j.id+'_用過_'+Date.now()+'.json'))}catch{}};
