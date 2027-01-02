@@ -30,7 +30,7 @@ jobs:
       - name: build test exe (artifact only)
         run: |
           pip install pyinstaller
-          pyinstaller --noconfirm --onefile --console --name Archie-1.6-test --paths . --collect-all sounddevice --collect-all google.genai --collect-all certifi --collect-all sherpa_onnx --hidden-import comtypes.stream --hidden-import pycaw.pycaw --hidden-import pygetwindow --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 archie_exe_entry.py
+          pyinstaller --noconfirm --onefile --console --name Archie-1.6-test --paths . --collect-all sounddevice --collect-all google.genai --collect-all certifi --collect-all sherpa_onnx --add-data "jarvis/brain/jarvis_persona.txt;jarvis/brain" --hidden-import comtypes.stream --hidden-import pycaw.pycaw --hidden-import pygetwindow --hidden-import pynput.keyboard._win32 --hidden-import pynput.mouse._win32 archie_exe_entry.py
       - name: check exe
         shell: bash
         run: |
