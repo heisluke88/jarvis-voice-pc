@@ -64,6 +64,7 @@ class TargetAppCategory(str, Enum):
     LDPLAYER = "ldplayer"
     CREDENTIAL_STORE = "credential_store"
     SAVE_CONFIRM_DIALOG = "save_confirm_dialog"
+    TERMINAL_OR_SHELL = "terminal_or_shell"
     MESSAGING_OR_MAIL = "messaging_or_mail"
     PAYMENT_OR_CHECKOUT = "payment_or_checkout"
     FILE_MANAGER_OR_DESKTOP = "file_manager_or_desktop"
@@ -77,8 +78,14 @@ class TargetAppCategory(str, Enum):
 DECLARED_TOOL_PARAMS: dict[str, frozenset[str]] = {
     "voice_type_text": frozenset({"text", "press_enter"}),
     "press_key_action": frozenset({"key", "repeat"}),
+    "key_down": frozenset({"key"}),
+    "key_up": frozenset({"key"}),
+    "hotkey": frozenset({"keys", "shortcut"}),
     "run_shortcut": frozenset({"shortcut"}),
     "scroll_screen": frozenset({"direction", "amount"}),
+    "mouse_down": frozenset({"x", "y", "button"}),
+    "mouse_up": frozenset({"x", "y", "button"}),
+    "move_mouse": frozenset({"x", "y"}),
     "click_visual_target": frozenset({"target_description", "button"}),
     "show_screen_grid": frozenset({"zoom_cell"}),
     "hide_screen_grid": frozenset(),
@@ -180,14 +187,35 @@ _SAVE_DIALOG_TITLE_RE = re.compile(
 )
 
 
-# --- 2. Target Window Category Patterns ---
+# --- 2. Target Window Category Patterns (Default-Ask Structural Model) ---
+
+_TERMINAL_PROC_SET = frozenset(
+    {
+        "cmd.exe", "cmd", "powershell.exe", "powershell", "pwsh.exe", "pwsh",
+        "windowsterminal.exe", "wt.exe", "wt", "conhost.exe", "openconsole.exe",
+        "mintty.exe", "bash.exe", "bash", "sh.exe", "zsh.exe", "wsl.exe", "wslhost.exe",
+        "putty.exe", "kitty.exe", "alacritty.exe", "wezterm-gui.exe", "wezterm.exe",
+        "hyper.exe", "cmder.exe", "conemu.exe", "conemu64.exe", "mobaxterm.exe",
+        "xshell.exe", "securecrt.exe", "cscript.exe", "wscript.exe", "mshta.exe",
+        "ssh.exe", "telnet.exe", "ftp.exe", "python.exe", "python3.exe", "node.exe",
+        "regedit.exe", "diskpart.exe", "mmc.exe",
+    }
+)
+
+_TERMINAL_TITLE_RE = re.compile(
+    r"(?:命令提示字元|command\s+prompt|\bcmd\.exe\b|^(?:系統管理員:\s*)?cmd$|"
+    r"\bpowershell\b|\bpwsh\b|windows\s+terminal|終端機|git\s+bash|\bwsl\b|"
+    r"anaconda\s+prompt|developer\s+command\s+prompt|\bputty\b|\bxshell\b|\bmobaxterm\b|\bsecurecrt\b|"
+    r"^(?:執行|run)$|執行對話方塊|run\s+dialog|快速連結|win\+x|登錄編輯程式|registry\s+editor)",
+    re.IGNORECASE,
+)
 
 _MESSAGING_PROC_SET = frozenset(
     {
         "line.exe", "line", "telegram.exe", "wechat.exe", "weixin.exe", "slack.exe",
         "teams.exe", "ms-teams.exe", "discord.exe", "skype.exe", "whatsapp.exe",
         "signal.exe", "outlook.exe", "olk.exe", "thunderbird.exe", "hxoutlook.exe",
-        "hxmail.exe", "winmail.exe", "foxmail.exe",
+        "hxmail.exe", "winmail.exe", "foxmail.exe", "messenger.exe",
     }
 )
 
@@ -208,33 +236,51 @@ _PAYMENT_TITLE_RE = re.compile(
 )
 
 _FILE_MANAGER_PROC_SET = frozenset(
-    {"explorer.exe", "totalcmd.exe", "totalcmd64.exe", "7zfm.exe", "winrar.exe", "xyplorer.exe", "onecommander.exe"}
+    {
+        "explorer.exe", "totalcmd.exe", "totalcmd64.exe", "7zfm.exe", "winrar.exe",
+        "xyplorer.exe", "onecommander.exe", "files.exe", "q-dir.exe", "doublecmd.exe",
+    }
 )
 
 _FILE_MANAGER_TITLE_RE = re.compile(
-    r"(?:檔案總管|file\s+explorer|資源回收筒|recycle\s+bin|^(?:本機|桌面|desktop|this\s+pc)$)",
+    r"(?:檔案總管|file\s+explorer|資源回收筒|recycle\s+bin|^(?:本機|桌面|desktop|this\s+pc|program\s+manager|資料夾)$)",
+    re.IGNORECASE,
+)
+
+_DESKTOP_ROOT_TITLE_RE = re.compile(
+    r"^(?:桌面|desktop|program\s+manager)$",
     re.IGNORECASE,
 )
 
 _EDITOR_PROC_SET = frozenset(
     {
         "excel.exe", "winword.exe", "powerpnt.exe", "notepad.exe", "notepad++.exe",
-        "code.exe", "devenv.exe", "pycharm64.exe", "pycharm.exe", "idea64.exe",
-        "sublime_text.exe", "mspaint.exe", "photoshop.exe", "illustrator.exe",
-        "acad.exe", "acrord32.exe", "acrobat.exe", "foxitpdfeditor.exe", "foxitreader.exe",
-        "soffice.bin", "soffice.exe", "wps.exe", "et.exe", "wpp.exe", "wordpad.exe",
+        "code.exe", "cursor.exe", "windsurf.exe", "devenv.exe", "pycharm64.exe", "pycharm.exe",
+        "idea64.exe", "webstorm64.exe", "sublime_text.exe", "mspaint.exe", "paintstudio.view.exe",
+        "photoshop.exe", "illustrator.exe", "indesign.exe", "premiere.exe", "afterfx.exe",
+        "acad.exe", "sketchup.exe", "revit.exe", "3dsmax.exe", "rhino.exe", "blender.exe",
+        "sldworks.exe", "gimp-2.10.exe", "gimp.exe", "krita.exe", "clipstudiopaint.exe",
+        "audacity.exe", "capcut.exe", "jianyingpro.exe", "acrord32.exe", "acrobat.exe",
+        "foxitpdfeditor.exe", "foxitreader.exe", "soffice.bin", "soffice.exe",
+        "wps.exe", "et.exe", "wpp.exe", "wordpad.exe", "obsidian.exe", "notion.exe",
+        "xmind.exe", "visio.exe", "winproj.exe", "msaccess.exe", "onenote.exe",
     }
 )
 
 _EDITOR_TITLE_OR_EXT_RE = re.compile(
-    r"(?:\b(?:word|winword|excel|powerpoint|powerpnt|notepad|vscode|pycharm|photoshop|illustrator|autocad|acrobat|foxit)\b|"
-    r"記事本|小畫家|visual\s*studio\s*code|libreoffice|"
-    r"\.(?:docx?|xlsx?|xlsm|csv|ods|pptx?|txt|md|rtf|psd|ai|dwg|dxf|pdf)\b)",
+    r"(?:\b(?:word|winword|excel|powerpoint|powerpnt|notepad|vscode|pycharm|photoshop|illustrator|"
+    r"indesign|premiere|after\s*effects|autocad|sketchup|revit|3ds\s*max|rhino|blender|solidworks|"
+    r"gimp|krita|audacity|capcut|acrobat|foxit|obsidian|notion|xmind|visio|onenote|"
+    r"google\s*(?:docs|sheets|slides)|figma|canva|overleaf|photopea|hackmd)\b|"
+    r"記事本|小畫家|剪映|visual\s*studio\s*code|libreoffice|google\s*(?:文件|試算表|簡報)|"
+    r"^(?:未命名|無標題|untitled)\b|"
+    r"\.(?:docx?|xlsx?|xlsm|csv|ods|pptx?|txt|md|rtf|psd|ai|indd|prproj|aep|dwg|dxf|skp|rvt|blend|sldprt|xcf|kra|clip|aup3|vsdx|mpp|pdf)\b)",
     re.IGNORECASE,
 )
 
 _SPREADSHEET_OR_DOC_QUOTE_CAPABLE_RE = re.compile(
-    r"(?:\b(?:excel|winword|word|soffice|wps|et\.exe|libreoffice\s+calc)\b|"
+    r"(?:\b(?:excel|winword|word|soffice|wps|et\.exe|libreoffice\s+calc|google\s*sheets)\b|"
+    r"google\s*試算表|"
     r"\.(?:xlsx?|xlsm|csv|ods|docx?)\b|"
     r"報價|公版|帳本|帳務|總帳|會計|請款|對帳|損益|薪資)",
     re.IGNORECASE,
@@ -250,15 +296,38 @@ _UNSAVED_TITLE_MARKER_RE = re.compile(
     re.IGNORECASE,
 )
 
-_KNOWN_SAFE_NON_EDITOR_WINDOW_RE = re.compile(
-    r"(?:小算盤|計算機|calculator|calc\.exe|google\s+chrome|microsoft\s+edge|mozilla\s+firefox|"
-    r"chrome\.exe|msedge\.exe|firefox\.exe|spotify|youtube|檔案總管|explorer\.exe|設定|settings|"
-    r"工作管理員|taskmgr|控制台|control\.exe|行事曆|天氣|時鐘|媒體播放器)",
+# Strict whitelist of stateless non-document processes & titles (`15:06 #3`: 只有確定不會存檔的直接關，認不出來的一律先問)
+_SAFE_STATELESS_PROC_SET = frozenset(
+    {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe", "vivaldi.exe", "iexplore.exe",
+        "calc.exe", "calculatorapp.exe", "win32calc.exe",
+        "spotify.exe", "wmplayer.exe", "vlc.exe", "mpc-hc64.exe", "mpc-hc.exe",
+        "potplayermini64.exe", "potplayer.exe", "foobar2000.exe", "itunes.exe",
+        "music.ui.exe", "video.ui.exe", "microsoft.media.player.exe", "microsoft.photos.exe",
+        "bingweather.exe", "time.exe", "sndvol.exe", "taskmgr.exe",
+        "systemsettings.exe", "control.exe", "charmap.exe", "magnify.exe",
+    }
+)
+
+_SAFE_STATELESS_TITLE_RE = re.compile(
+    r"(?:小算盤|計算機|\bcalculator\b|"
+    r"google\s+chrome|\bchrome\b|microsoft\s+edge|\bedge\b|mozilla\s+firefox|\bfirefox\b|\bbrave\b|瀏覽器|"
+    r"\bspotify\b|\bvlc\b|\bpotplayer\b|\bfoobar2000\b|媒體播放器|音樂播放器|影片播放器|windows\s+media\s+player|youtube|"
+    r"天氣|\bweather\b|時鐘|鬧鐘與時鐘|windows\s*設定|^(?:設定|settings)$|控制台|音量混音程式|工作管理員|相片檢視器)",
     re.IGNORECASE,
 )
 
+_KNOWN_SAFE_DESKTOP_EXES = frozenset(
+    {
+        "chrome.exe", "msedge.exe", "firefox.exe", "brave.exe", "opera.exe",
+        "notepad.exe", "calc.exe", "calculatorapp.exe", "explorer.exe",
+        "excel.exe", "winword.exe", "powerpnt.exe", "outlook.exe",
+        "spotify.exe", "vlc.exe", "code.exe", "mspaint.exe",
+    }
+)
 
-# --- 3. Canonical Key & Shortcut Normalization (A1.3) ---
+
+# --- 3. Canonical Key & Shortcut Normalization (A1.3 & 15:06 #1/#2/#4) ---
 
 _SHORTCUT_PHRASE_MAP: dict[str, tuple[str, ...]] = {
     "copy": ("ctrl", "c"),
@@ -283,6 +352,9 @@ _SHORTCUT_PHRASE_MAP: dict[str, tuple[str, ...]] = {
     "close_tab": ("ctrl", "w"),
     "關閉分頁": ("ctrl", "w"),
     "關分頁": ("ctrl", "w"),
+    "關閉所有分頁": ("ctrl", "shift", "w"),
+    "關閉全部": ("ctrl", "shift", "w"),
+    "關閉整個視窗": ("ctrl", "shift", "w"),
     "reopen_tab": ("ctrl", "shift", "t"),
     "還原分頁": ("ctrl", "shift", "t"),
     "next_tab": ("ctrl", "tab"),
@@ -300,6 +372,8 @@ _SHORTCUT_PHRASE_MAP: dict[str, tuple[str, ...]] = {
     "close_window": ("alt", "f4"),
     "關閉視窗": ("alt", "f4"),
     "關視窗": ("alt", "f4"),
+    "結束程式": ("ctrl", "q"),
+    "離開程式": ("ctrl", "q"),
     "show_desktop": ("win", "d"),
     "回到桌面": ("win", "d"),
     "lock_screen": ("win", "l"),
@@ -308,6 +382,8 @@ _SHORTCUT_PHRASE_MAP: dict[str, tuple[str, ...]] = {
     "工作檢視": ("win", "tab"),
     "screenshot": ("win", "shift", "s"),
     "截圖": ("win", "shift", "s"),
+    "run_dialog": ("win", "r"),
+    "開啟執行": ("win", "r"),
     "delete_line": ("ctrl", "a", "backspace"),
     "刪除": ("delete",),
     "永久刪除": ("shift", "delete"),
@@ -320,15 +396,25 @@ _KEY_TOKEN_ALIASES: dict[str, str] = {
     "ctl": "ctrl",
     "lctrl": "ctrl",
     "rctrl": "ctrl",
+    "controlleft": "ctrl",
+    "controlright": "ctrl",
     "option": "alt",
     "menu": "alt",
     "lalt": "alt",
     "ralt": "alt",
+    "altleft": "alt",
+    "altright": "alt",
     "lshift": "shift",
     "rshift": "shift",
+    "shiftleft": "shift",
+    "shiftright": "shift",
     "windows": "win",
+    "winleft": "win",
+    "winright": "win",
     "super": "win",
     "meta": "win",
+    "metaleft": "win",
+    "metaright": "win",
     "cmd": "win",
     "command": "win",
     "return": "enter",
@@ -338,6 +424,7 @@ _KEY_TOKEN_ALIASES: dict[str, str] = {
     "換行": "enter",
     "送出": "enter",
     "del": "delete",
+    "ins": "insert",
     "esc": "escape",
     "bksp": "backspace",
     "spacebar": "space",
@@ -352,8 +439,34 @@ _CLOSE_KEY_COMBOS = frozenset(
     {
         ("alt", "f4"),
         ("ctrl", "w"),
+        ("ctrl", "shift", "w"),
         ("ctrl", "f4"),
         ("ctrl", "q"),
+        ("ctrl", "shift", "q"),
+    }
+)
+
+_GLOBAL_SYSTEM_LAUNCHER_COMBOS = frozenset(
+    {
+        ("win", "r"),
+        ("win", "x"),
+        ("ctrl", "alt", "delete"),
+    }
+)
+
+_TERMINAL_SUBMIT_OR_PASTE_COMBOS = frozenset(
+    {
+        ("enter",),
+        ("ctrl", "enter"),
+        ("shift", "enter"),
+        ("alt", "enter"),
+        ("win", "enter"),
+        ("ctrl", "m"),
+        ("ctrl", "j"),
+        ("ctrl", "v"),
+        ("ctrl", "shift", "v"),
+        ("shift", "insert"),
+        ("alt", "r"),
     }
 )
 
@@ -371,6 +484,7 @@ _PAYMENT_SUBMIT_KEY_COMBOS = frozenset(
     {
         ("enter",),
         ("ctrl", "enter"),
+        ("alt", "enter"),
         ("space",),
     }
 )
@@ -387,6 +501,7 @@ _EXPLORER_MUTATE_KEY_COMBOS = frozenset(
     {
         ("ctrl", "x"),
         ("ctrl", "v"),
+        ("shift", "insert"),
         ("f2",),
     }
 )
@@ -422,7 +537,8 @@ def normalize_key_combo(raw_key_or_shortcut: Any) -> tuple[str, ...]:
 _OPEN_APP_SHELL_OR_CMD_NAMES = frozenset(
     {
         "cmd", "cmd.exe", "powershell", "powershell.exe", "pwsh", "pwsh.exe",
-        "wt", "wt.exe", "terminal", "終端機", "命令提示字元",
+        "wt", "wt.exe", "windowsterminal", "windowsterminal.exe", "windows terminal",
+        "terminal", "終端機", "命令提示字元", "git bash", "anaconda prompt", "執行",
         "bash", "bash.exe", "sh", "zsh", "wsl", "wsl.exe",
         "cscript", "cscript.exe", "wscript", "wscript.exe", "mshta", "mshta.exe",
         "rundll32", "rundll32.exe", "reg", "reg.exe", "regedit", "regedit.exe",
@@ -468,20 +584,25 @@ _CLI_FLAG_TOKEN_RE = re.compile(
 )
 
 
-# --- 5. Semantic Button & Multi-Step GUI Goal Classifiers (A1.3) ---
+# --- 5. Semantic Button & Multi-Step GUI Goal Classifiers (A1.3 & 15:06) ---
 
 _SEND_CLICK_LABEL_RE = re.compile(
     r"(?:傳送|發送|寄出|送出|寄信|發信|回覆並傳送|傳檔|上傳|分享給|\bsend\b|\bsubmit\b|\bpost\b|\bshare\b|紙飛機)",
     re.IGNORECASE,
 )
 
+_TERMINAL_SUBMIT_CLICK_LABEL_RE = re.compile(
+    r"(?:確定|執行|送出|貼上|\bok\b|\brun\b|\bexecute\b|\bpaste\b|\bsubmit\b)",
+    re.IGNORECASE,
+)
+
 _SAFE_READONLY_CLICK_LABEL_RE = re.compile(
-    r"^(?:搜尋框|輸入框|文字框|捲軸|最小化|最大化|縮小|放大|設定齒輪|音量|播放|暫停|上一頁|返回)$",
+    r"(?:搜尋框|搜尋列|輸入框|文字框|捲軸|最小化|最大化|縮小|放大|設定齒輪|音量|播放|暫停|上一頁|下一頁|返回)",
     re.IGNORECASE,
 )
 
 _CLOSE_CLICK_LABEL_RE = re.compile(
-    r"(?:關閉|關掉|右上角\s*(?:[xX✕×叉]|關閉|關掉)|點\s*[xX✕×叉]|^[xX✕×]$|\bclose\b|關閉分頁|關閉視窗)",
+    r"(?:關閉|關掉|右上角\s*(?:[xX✕×叉]|關閉|關掉)|點\s*[xX✕×叉]|^[xX✕×]$|\bclose\b|關閉分頁|關閉視窗|關閉全部)",
     re.IGNORECASE,
 )
 
@@ -510,6 +631,12 @@ _GUI_GOAL_SEND_RE = re.compile(
 
 _GUI_GOAL_POWER_RE = re.compile(
     r"(?:\b(?:shutdown|restart-computer|stop-computer|logoff|reboot)\b|關機|重開機|重新開機|重新啟動|登出電腦|系統登出)",
+    re.IGNORECASE,
+)
+
+_GUI_GOAL_SHELL_RE = re.compile(
+    r"(?:\b(?:cmd|cmd\.exe|powershell|pwsh|windows\s+terminal|wt\.exe|git\s+bash|wsl|bash|regedit)\b|"
+    r"命令提示字元|終端機|win\s*\+\s*[rx]|開啟執行|執行對話方塊|執行系統指令|跑指令)",
     re.IGNORECASE,
 )
 
@@ -724,6 +851,9 @@ class GuardrailEngine:
         self._pending_order: list[str] = []
         self._pending: dict[str, PendingApproval] = {}
         self._consumed_token_ids: set[str] = set()
+        self._held_modifiers: set[str] = set()
+        self._mouse_down_state: dict[str, Any] | None = None
+        self._launcher_overlay_mode: str | None = None
 
         self._explicit_active_window_provider = active_window_provider
         self._controller_active_window_provider: Callable[[], dict[str, Any]] | None = None
@@ -859,7 +989,7 @@ class GuardrailEngine:
         return None
 
     def classify_window_category(self, window_info: dict[str, Any]) -> TargetAppCategory:
-        """Classify a real window into a canonical `TargetAppCategory` (`A1.3`)."""
+        """Classify a real window into a canonical `TargetAppCategory` (`A1.3` & `15:06` Default-Ask)."""
         title = str(window_info.get("title", "") or "").strip()
         proc = str(window_info.get("process_name", "") or "").strip()
         proc_low = Path(proc.replace("\\", "/")).name.lower() if proc else ""
@@ -878,23 +1008,32 @@ class GuardrailEngine:
         if _SAVE_DIALOG_TITLE_RE.search(title):
             return TargetAppCategory.SAVE_CONFIRM_DIALOG
 
+        # Check TERMINAL_OR_SHELL BEFORE FILE_MANAGER_OR_DESKTOP because `explorer.exe` hosts
+        # the Windows `執行` (Win+R Run) dialog and `Win+X` quick admin menu!
+        if proc_low in _TERMINAL_PROC_SET or _TERMINAL_TITLE_RE.search(title):
+            return TargetAppCategory.TERMINAL_OR_SHELL
+
         if _PAYMENT_TITLE_RE.search(title):
             return TargetAppCategory.PAYMENT_OR_CHECKOUT
 
         if proc_low in _MESSAGING_PROC_SET or _MESSAGING_TITLE_RE.search(title):
             return TargetAppCategory.MESSAGING_OR_MAIL
 
+        if _UNSAVED_TITLE_MARKER_RE.search(title) or proc_low in _EDITOR_PROC_SET or _EDITOR_TITLE_OR_EXT_RE.search(combined):
+            return TargetAppCategory.EDITOR_OR_OFFICE
+
         if proc_low in _FILE_MANAGER_PROC_SET or _FILE_MANAGER_TITLE_RE.search(title):
             return TargetAppCategory.FILE_MANAGER_OR_DESKTOP
 
-        if (
-            proc_low in _EDITOR_PROC_SET
-            or _EDITOR_TITLE_OR_EXT_RE.search(combined)
-            or _UNSAVED_TITLE_MARKER_RE.search(title)
-        ):
-            return TargetAppCategory.EDITOR_OR_OFFICE
+        # Strict Default-Ask whitelist (`15:06 #3`): ONLY positively known stateless viewers/browsers/calculators/players
+        # qualify as `SAFE_GENERAL_APP`. If `proc_low` is known and NOT in `_SAFE_STATELESS_PROC_SET` (e.g. `SketchUp.exe`,
+        # `zwcad.exe`, `freecad.exe`, or any unlisted desktop app), it MUST remain `UNKNOWN` so closing/clicking asks first!
+        if proc_low:
+            if proc_low in _SAFE_STATELESS_PROC_SET:
+                return TargetAppCategory.SAFE_GENERAL_APP
+            return TargetAppCategory.UNKNOWN
 
-        if _KNOWN_SAFE_NON_EDITOR_WINDOW_RE.search(combined):
+        if _SAFE_STATELESS_TITLE_RE.search(title):
             return TargetAppCategory.SAFE_GENERAL_APP
 
         return TargetAppCategory.UNKNOWN
@@ -996,7 +1135,7 @@ class GuardrailEngine:
         return None
 
     def evaluate_window_close(self, window_info: dict[str, Any], *, is_resolved_real_window: bool = True) -> tuple[RiskLevel, str]:
-        """Evaluate closing a window per Claude回覆 問題 3 & Round 2 A1 (never trusting AI `saved`)."""
+        """Evaluate closing a window under Default-Ask (`15:06 #3`: 只有確定不會存檔的直接關，認不出來的一律先問)."""
         title = str(window_info.get("title", "") or "").strip()
         proc = str(window_info.get("process_name", "") or "").strip()
         cat = self.classify_window_category(window_info)
@@ -1011,36 +1150,41 @@ class GuardrailEngine:
         if _UNSAVED_TITLE_MARKER_RE.search(title):
             return RiskLevel.CONFIRM_REQUIRED, f"視窗「{title}」帶有未存檔記號，關閉前需請您說「確認」"
 
-        # If no real OS/enumerated window could be resolved (only a raw query like "案場A") and it's not
-        # demonstrably a known safe non-editor app, require confirmation rather than guessing!
-        if not is_resolved_real_window and cat != TargetAppCategory.SAFE_GENERAL_APP:
+        # 1. Positively identified stateless viewer (Browser non-mail/non-payment/non-editor, Calculator, Media Player, Clock, etc.)
+        if cat == TargetAppCategory.SAFE_GENERAL_APP:
+            return RiskLevel.AUTO_ALLOW, f"無存檔狀態之一般視窗「{title or proc}」正常關閉（WM_CLOSE）"
+
+        # 2. Ordinary File Explorer folder window (NOT Desktop/Program Manager which triggers Windows Shut Down dialog!)
+        if cat == TargetAppCategory.FILE_MANAGER_OR_DESKTOP:
+            if not title or _DESKTOP_ROOT_TITLE_RE.search(title):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    "對桌面執行關閉可能觸發系統關機選單，需先請您說「確認」",
+                )
+            return RiskLevel.AUTO_ALLOW, f"資料夾瀏覽視窗「{title}」正常關閉（WM_CLOSE）"
+
+        # 3. Unresolved partial query string (e.g., "案場A") that is not a stateless viewer -> MUST ask!
+        if not is_resolved_real_window:
             return (
                 RiskLevel.CONFIRM_REQUIRED,
                 f"無法確認目標視窗「{title or '未指定視窗'}」的實際程式與存檔狀態，關閉前需請您說「確認」",
             )
 
-        if cat == TargetAppCategory.EDITOR_OR_OFFICE:
-            # Read-only saved check strictly from OS / COM inspector or verified OS window struct (NEVER AI args)
-            saved_state: bool | None = window_info.get("saved") if is_resolved_real_window else None
-            if saved_state is None and self._office_saved_checker is not None:
-                try:
-                    saved_state = self._office_saved_checker(window_info)
-                except Exception:
-                    saved_state = None
-            if saved_state is True:
-                return RiskLevel.AUTO_ALLOW, f"文件視窗「{title}」已由系統唯讀確認為已存檔狀態，可安全正常關閉"
-            return (
-                RiskLevel.CONFIRM_REQUIRED,
-                f"編輯類視窗「{title or proc}」未存檔或無法確認存檔狀態，為避免遺失資料，關閉前需請您說「確認」",
-            )
+        # 4. Known Editor / Office OR Unrecognized App (`SketchUp`, `ZWCAD`, `FreeCAD`, etc.):
+        #    ONLY auto-allow if read-only OS/COM check positively confirms `Saved == True`; otherwise ALWAYS ask!
+        saved_state: bool | None = window_info.get("saved")
+        if saved_state is None and cat == TargetAppCategory.EDITOR_OR_OFFICE and self._office_saved_checker is not None:
+            try:
+                saved_state = self._office_saved_checker(window_info)
+            except Exception:
+                saved_state = None
+        if saved_state is True:
+            return RiskLevel.AUTO_ALLOW, f"視窗「{title}」已由系統唯讀確認為已存檔狀態，可安全正常關閉"
 
-        if cat == TargetAppCategory.UNKNOWN and not proc:
-            return (
-                RiskLevel.CONFIRM_REQUIRED,
-                f"無法辨識視窗「{title or '目前視窗'}」所屬程式與存檔狀態，關閉前需請您說「確認」",
-            )
-
-        return RiskLevel.AUTO_ALLOW, "一般視窗正常關閉（WM_CLOSE）"
+        return (
+            RiskLevel.CONFIRM_REQUIRED,
+            f"視窗「{title or proc or '目前視窗'}」未存檔或無法確認不會遺失資料，關閉前需請您說「確認」",
+        )
 
     def _assess_open_application(self, args: dict[str, Any]) -> tuple[RiskLevel, str]:
         """Enforce `A1.4`: `open_application` only opens indexed apps, safe folders, general docs, or URLs."""
@@ -1098,20 +1242,24 @@ class GuardrailEngine:
             if not item_str or item_str.lower().startswith(("http://", "https://")):
                 continue
             cleaned_item = item_str.strip("\"'")
+            item_base = Path(cleaned_item.replace("\\", "/")).name.lower()
             ext = Path(cleaned_item.replace("\\", "/")).suffix.lower()
             if ext in _DANGEROUS_LAUNCH_EXTENSIONS:
                 return (
                     RiskLevel.CONFIRM_REQUIRED,
                     f"「{item_str}」為腳本、安裝檔或系統設定檔（{ext}），需請您說「確認」後才可執行",
                 )
-            if _INSTALLER_NAME_RE.search(Path(cleaned_item.replace("\\", "/")).name):
+            if _INSTALLER_NAME_RE.search(item_base):
                 return (
                     RiskLevel.CONFIRM_REQUIRED,
                     f"「{item_str}」疑似為安裝或解除安裝程式，需請您說「確認」後才可執行",
                 )
             if ext == ".exe":
-                # Raw .exe is only auto-allowed if verified in the Start Menu / safe alias index
-                is_indexed = bool(self._app_index_checker and self._app_index_checker(cleaned_item))
+                # Raw .exe is only auto-allowed if verified in the Start Menu / safe desktop alias index
+                is_indexed = (
+                    item_base in _KNOWN_SAFE_DESKTOP_EXES
+                    or bool(self._app_index_checker and self._app_index_checker(cleaned_item))
+                )
                 if not is_indexed:
                     return (
                         RiskLevel.CONFIRM_REQUIRED,
@@ -1130,6 +1278,138 @@ class GuardrailEngine:
 
         return RiskLevel.AUTO_ALLOW, "日常開啟安全軟體、資料夾、一般文件或網址，直接執行"
 
+    def _evaluate_drag_action(self, target_win: dict[str, Any], cat: TargetAppCategory, win_title: str) -> tuple[RiskLevel, str]:
+        """Default-Ask drag policy (`15:06 #2 & #3`): only positively stateless viewers auto-allow drag."""
+        if cat == TargetAppCategory.SAFE_GENERAL_APP:
+            return RiskLevel.AUTO_ALLOW, "無檔案狀態之一般檢視視窗畫面拖曳，直接執行"
+        if cat == TargetAppCategory.EDITOR_OR_OFFICE:
+            quote_check = self._check_quote_or_ledger_edit(target_win)
+            if quote_check is not None:
+                return quote_check
+        return (
+            RiskLevel.CONFIRM_REQUIRED,
+            f"在「{win_title}」執行拖曳（可能搬移、刪除或傳送檔案），需先請您說「確認」",
+        )
+
+    def _evaluate_click_action(
+        self,
+        tool_name: str,
+        args: dict[str, Any],
+        target_win: dict[str, Any],
+        cat: TargetAppCategory,
+        win_title: str,
+        ic: dict[str, Any],
+    ) -> tuple[RiskLevel, str]:
+        """Unified click / mouse_down / mouse_up check under Default-Ask (`15:06 #1, #2, #3`)."""
+        has_real_window = bool(target_win.get("title") or target_win.get("process_name"))
+        btn = str(args.get("button", "") or "").strip().lower()
+        is_right_or_middle = tool_name.endswith(("right_click", "middle_click")) or btn in {
+            "right", "right_click", "右鍵", "middle", "middle_click", "中鍵",
+        }
+
+        desc = " ".join(
+            str(x).strip()
+            for x in (
+                args.get("target_description", ""),
+                ic.get("detected_label", ""),
+                args.get("intent", ""),
+            )
+            if x and str(x).strip()
+        ).strip()
+        # Strip generic default action-name intents (e.g. ComputerUseAgent defaulting intent=action_name)
+        if desc.lower() in {
+            "click", "double_click", "triple_click", "right_click", "middle_click",
+            "click_at", "mouse_click", "mouse_down", "mouse_up",
+        }:
+            desc = ""
+
+        if desc and _DONT_SAVE_CLICK_RE.search(desc):
+            return (
+                RiskLevel.BLOCKED,
+                "紅線攔截：跳出存檔詢問視窗時必須停住告知老闆，禁止自動點擊「不儲存」",
+            )
+        if desc and is_ldplayer_text(desc):
+            return RiskLevel.BLOCKED, "紅線攔截：完全禁止點擊雷電模擬器（LDPlayer）"
+        if desc and is_secret_or_password_text(desc):
+            return RiskLevel.BLOCKED, "紅線攔截：完全禁止點擊或讀取密碼與金鑰"
+
+        # Right-click or middle-click in a Terminal pastes & executes clipboard commands!
+        if cat == TargetAppCategory.TERMINAL_OR_SHELL and is_right_or_middle:
+            return (
+                RiskLevel.CONFIRM_REQUIRED,
+                f"在終端機視窗「{win_title}」按右鍵或中鍵可能直接貼上並執行指令，需先請您說「確認」",
+            )
+
+        # Hover-only grid move when mouse button is NOT held down
+        if tool_name == "click_grid_cell" and btn in {"hover", "move", "移動"} and self._mouse_down_state is None:
+            return RiskLevel.AUTO_ALLOW, "單純移動游標檢視，直接執行"
+
+        target_identified = bool(desc) and tool_name != "click_grid_cell"
+
+        if not target_identified:
+            # Default-Ask (`15:06 #3`): unidentified coordinate/grid clicks ONLY auto-allow on
+            # positively known stateless viewers (`SAFE_GENERAL_APP`) or empty Linux dry-run test desktop.
+            if cat in {
+                TargetAppCategory.TERMINAL_OR_SHELL,
+                TargetAppCategory.MESSAGING_OR_MAIL,
+                TargetAppCategory.PAYMENT_OR_CHECKOUT,
+                TargetAppCategory.FILE_MANAGER_OR_DESKTOP,
+                TargetAppCategory.EDITOR_OR_OFFICE,
+            } or (cat == TargetAppCategory.UNKNOWN and has_real_window) or self._launcher_overlay_mode is not None:
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在視窗「{win_title}」點擊未辨識位置，為避免誤執行指令、誤傳、誤刪或關閉未存檔內容，需先請您說「確認」",
+                )
+            return RiskLevel.AUTO_ALLOW, "無存檔狀態一般視窗點擊，直接執行"
+
+        # Identified semantic click target:
+        if _CLOSE_CLICK_LABEL_RE.search(desc):
+            return self.evaluate_window_close(target_win, is_resolved_real_window=has_real_window)
+
+        if _POWER_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊關機、重開機或登出按鈕「{desc}」，需先請您說「確認」"
+        if _SEND_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊傳送或寄出按鈕「{desc}」，需先請您說「確認」"
+        if _PAYMENT_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊付款或結帳按鈕「{desc}」，需先請您說「確認」"
+        if _FILE_MUTATE_CLICK_LABEL_RE.search(desc):
+            return RiskLevel.CONFIRM_REQUIRED, f"點擊刪除或搬移按鈕「{desc}」，需先請您說「確認」"
+
+        if cat == TargetAppCategory.TERMINAL_OR_SHELL or self._launcher_overlay_mode is not None:
+            if _TERMINAL_SUBMIT_CLICK_LABEL_RE.search(desc) or not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在終端機或執行視窗「{win_title}」點擊「{desc}」，需先請您說「確認」",
+                )
+
+        if cat == TargetAppCategory.MESSAGING_OR_MAIL:
+            if not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在通訊或郵件視窗「{win_title}」點擊「{desc}」，需先請您說「確認」",
+                )
+
+        if cat == TargetAppCategory.PAYMENT_OR_CHECKOUT:
+            if not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在付款或結帳視窗「{win_title}」點擊「{desc}」，需先請您說「確認」",
+                )
+
+        if cat == TargetAppCategory.FILE_MANAGER_OR_DESKTOP:
+            if not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在檔案總管「{win_title}」點擊「{desc}」，需先請您說「確認」",
+                )
+
+        if cat == TargetAppCategory.EDITOR_OR_OFFICE:
+            quote_check = self._check_quote_or_ledger_edit(target_win)
+            if quote_check is not None and not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
+                return quote_check
+
+        return RiskLevel.AUTO_ALLOW, "日常安全視覺點擊，直接執行"
+
     def _evaluate_input_action_matrix(
         self,
         tool_name: str,
@@ -1137,9 +1417,10 @@ class GuardrailEngine:
         target_win: dict[str, Any],
         internal_context: dict[str, Any] | None = None,
     ) -> tuple[RiskLevel, str]:
-        """Single unified `(ActionKind × TargetAppCategory)` table (`A1.3` & `B1`)."""
+        """Single unified `(ActionKind × TargetAppCategory)` Default-Ask table (`A1.3`, `B1`, `15:06 #1–#4`)."""
         cat = self.classify_window_category(target_win)
         win_title = str(target_win.get("title", "") or "目前視窗")
+        has_real_window = bool(target_win.get("title") or target_win.get("process_name"))
 
         # --- Global Foreground Hard Blocks ---
         if cat == TargetAppCategory.LDPLAYER:
@@ -1154,12 +1435,20 @@ class GuardrailEngine:
 
         ic = internal_context or {}
 
-        # --- 1. Typing Text (`voice_type_text`, `computer_use.type_text`) ---
+        # --- 0. Benign Passive Computer-Use Actions (`wait`, `take_screenshot`, `scroll`) ---
+        if tool_name in {"computer_use.wait", "computer_use.take_screenshot", "computer_use.scroll"}:
+            return RiskLevel.AUTO_ALLOW, "非破壞性畫面等待、截圖或捲動"
+
+        # --- 1. Typing Text (`voice_type_text`, `computer_use.type_text`, `computer_use.type`) ---
         if tool_name in {"voice_type_text", "computer_use.type_text", "computer_use.type"}:
             text_val = str(args.get("text", "") or "")
             press_enter = bool(args.get("press_enter", False)) or ("\n" in text_val or "\r" in text_val)
 
-            # Messaging/Mail & Payment: typing alone is allowed, but submitting (`press_enter=True`) requires confirm!
+            if press_enter and (cat == TargetAppCategory.TERMINAL_OR_SHELL or self._launcher_overlay_mode is not None):
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在終端機或系統執行視窗「{win_title}」輸入指令並按 Enter 送出執行，需先請您說「確認」",
+                )
             if press_enter and cat == TargetAppCategory.MESSAGING_OR_MAIL:
                 return (
                     RiskLevel.CONFIRM_REQUIRED,
@@ -1179,38 +1468,85 @@ class GuardrailEngine:
             # B1: Plain typing content is NEVER false-blocked by words like "我明天去付款"!
             return RiskLevel.AUTO_ALLOW, "日常打字輸入，直接執行"
 
-        # --- 2. Key Press & Keyboard Shortcut (`press_key_action`, `run_shortcut`, `computer_use.key*`) ---
+        # --- 2. Unified Keyboard Table (`press_key_action`, `run_shortcut`, `key_down`, `key_up`, `hotkey`, `computer_use.*key*`) ---
         if tool_name in {
             "press_key_action",
             "run_shortcut",
+            "key_down",
+            "key_up",
+            "hotkey",
             "computer_use.key_combination",
             "computer_use.hotkey",
             "computer_use.press_key",
             "computer_use.key",
+            "computer_use.key_down",
+            "computer_use.key_up",
         }:
             raw_k = (
                 args.get("key")
                 if "key" in args
                 else (args.get("shortcut") if "shortcut" in args else args.get("keys"))
             )
-            combo = normalize_key_combo(raw_k)
-            if not combo:
+            raw_combo = normalize_key_combo(raw_k)
+            if not raw_combo:
                 return RiskLevel.CONFIRM_REQUIRED, f"無法辨識按鍵組合：{raw_k}"
+
+            is_key_down = tool_name in {"key_down", "computer_use.key_down"}
+            is_key_up = tool_name in {"key_up", "computer_use.key_up"}
+
+            # Combine with any currently held modifiers so split sequences (`key_down ctrl` -> `key_down w` / `press_key enter`)
+            # are evaluated identically to single-call shortcuts (`15:06 #2`)!
+            combo = normalize_key_combo(list(self._held_modifiers) + list(raw_combo))
+            if is_key_down:
+                for tok in raw_combo:
+                    if tok in _MODIFIER_ORDER:
+                        self._held_modifiers.add(tok)
+            elif is_key_up:
+                for tok in raw_combo:
+                    self._held_modifiers.discard(tok)
+
+            if self._launcher_overlay_mode is not None:
+                if combo == ("escape",):
+                    self._launcher_overlay_mode = None
+                    return RiskLevel.AUTO_ALLOW, "關閉執行選單"
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"在系統執行／管理選單（{self._launcher_overlay_mode}）送出按鍵（{'+'.join(combo)}），需先請您說「確認」",
+                )
+
+            # Pure modifier key press/hold (`ctrl`, `alt`, `shift`, `win` alone) is tracked in `_held_modifiers`
+            if all(tok in _MODIFIER_ORDER for tok in combo):
+                return RiskLevel.AUTO_ALLOW, "修飾鍵狀態記錄"
+
+            # Global system command launchers (`Win+R`, `Win+X`, `Ctrl+Alt+Delete`) -> ALWAYS ask (`15:06 #1`)!
+            if combo in _GLOBAL_SYSTEM_LAUNCHER_COMBOS:
+                return (
+                    RiskLevel.CONFIRM_REQUIRED,
+                    f"開啟系統執行或管理選單（{'+'.join(combo)}），可能執行系統指令或關機，需先請您說「確認」",
+                )
 
             # Permanent delete anywhere requires confirmation
             if combo == ("shift", "delete"):
                 return RiskLevel.CONFIRM_REQUIRED, "執行永久刪除快捷鍵（Shift+Delete），需先請您說「確認」"
 
-            # Any window/tab close combo goes through unified window close / save check!
+            # ALL window/tab/app close combos (`Alt+F4`, `Ctrl+W`, `Ctrl+Shift+W`, `Ctrl+F4`, `Ctrl+Q`, `Ctrl+Shift+Q`)
+            # go unconditionally through `evaluate_window_close` (`15:06 #3 & #4`)!
             if combo in _CLOSE_KEY_COMBOS:
-                if cat == TargetAppCategory.EDITOR_OR_OFFICE or _UNSAVED_TITLE_MARKER_RE.search(win_title):
-                    return self.evaluate_window_close(target_win, is_resolved_real_window=bool(target_win))
-                if combo == ("alt", "f4"):
-                    return self.evaluate_window_close(
-                        target_win,
-                        is_resolved_real_window=bool(target_win.get("title") or target_win.get("process_name")),
+                return self.evaluate_window_close(target_win, is_resolved_real_window=has_real_window)
+
+            # Window system menu (`Alt+Space`) allows `C` to close window — verify window close safety first
+            if combo == ("alt", "space"):
+                close_lvl, close_rsn = self.evaluate_window_close(target_win, is_resolved_real_window=has_real_window)
+                if close_lvl != RiskLevel.AUTO_ALLOW:
+                    return close_lvl, close_rsn
+
+            if cat == TargetAppCategory.TERMINAL_OR_SHELL:
+                if combo in _TERMINAL_SUBMIT_OR_PASTE_COMBOS:
+                    return (
+                        RiskLevel.CONFIRM_REQUIRED,
+                        f"在終端機或執行視窗「{win_title}」按下送出／貼上鍵（{'+'.join(combo)}）等同執行電腦指令，需先請您說「確認」",
                     )
-                return RiskLevel.AUTO_ALLOW, "一般非編輯視窗關閉分頁"
+                return RiskLevel.AUTO_ALLOW, "終端機視窗一般編輯移動按鍵"
 
             if cat == TargetAppCategory.MESSAGING_OR_MAIL:
                 if combo in _MESSAGING_SEND_KEY_COMBOS:
@@ -1240,7 +1576,6 @@ class GuardrailEngine:
                     )
 
             if cat == TargetAppCategory.EDITOR_OR_OFFICE:
-                # Modifying or saving a spreadsheet/Office file checks real path (A1.5)
                 is_edit_or_save_key = (
                     combo in {("ctrl", "s"), ("ctrl", "v"), ("ctrl", "x"), ("ctrl", "y"), ("ctrl", "z"), ("delete",), ("backspace",)}
                     or (len(combo) == 1 and (len(combo[0]) == 1 or combo[0] in {"enter", "space", "f2"}))
@@ -1252,22 +1587,48 @@ class GuardrailEngine:
 
             return RiskLevel.AUTO_ALLOW, "日常安全按鍵或快捷鍵，直接執行"
 
-        # --- 3. Drag & Drop (`drag_grid_cells`, `computer_use.drag*`) ---
+        # --- 3. Drag & Split-Drag (`drag_grid_cells`, `computer_use.drag*`, `mouse_down` -> `move_mouse` -> `mouse_up`) ---
         if tool_name in {"drag_grid_cells", "computer_use.drag", "computer_use.drag_and_drop"}:
-            if cat in {
-                TargetAppCategory.FILE_MANAGER_OR_DESKTOP,
-                TargetAppCategory.MESSAGING_OR_MAIL,
-                TargetAppCategory.PAYMENT_OR_CHECKOUT,
-            }:
-                return (
-                    RiskLevel.CONFIRM_REQUIRED,
-                    f"在「{win_title}」執行拖曳（可能搬移或傳送檔案），需先請您說「確認」",
-                )
-            if cat == TargetAppCategory.EDITOR_OR_OFFICE:
-                quote_check = self._check_quote_or_ledger_edit(target_win)
-                if quote_check is not None:
-                    return quote_check
-            return RiskLevel.AUTO_ALLOW, "一般畫面拖曳操作，直接執行"
+            return self._evaluate_drag_action(target_win, cat, win_title)
+
+        if tool_name in {"move_mouse", "computer_use.move_mouse"}:
+            if self._mouse_down_state is not None:
+                down_cat = self._mouse_down_state.get("cat", TargetAppCategory.UNKNOWN)
+                down_win = self._mouse_down_state.get("win", target_win)
+                down_title = str(self._mouse_down_state.get("title") or win_title)
+                lvl1, rsn1 = self._evaluate_drag_action(down_win, down_cat, down_title)
+                if lvl1 != RiskLevel.AUTO_ALLOW:
+                    return lvl1, rsn1
+                return self._evaluate_drag_action(target_win, cat, win_title)
+            return RiskLevel.AUTO_ALLOW, "單純移動滑鼠游標，直接執行"
+
+        if tool_name in {"mouse_down", "computer_use.mouse_down"}:
+            self._mouse_down_state = {
+                "x": args.get("x"),
+                "y": args.get("y"),
+                "cat": cat,
+                "title": win_title,
+                "win": dict(target_win),
+            }
+            return self._evaluate_click_action(tool_name, args, target_win, cat, win_title, ic)
+
+        if tool_name in {"mouse_up", "computer_use.mouse_up"}:
+            prev_down = self._mouse_down_state
+            self._mouse_down_state = None
+            if prev_down is not None:
+                moved = (args.get("x"), args.get("y")) != (prev_down.get("x"), prev_down.get("y"))
+                if moved:
+                    lvl_d1, rsn_d1 = self._evaluate_drag_action(
+                        prev_down.get("win", target_win),
+                        prev_down.get("cat", cat),
+                        str(prev_down.get("title") or win_title),
+                    )
+                    if lvl_d1 != RiskLevel.AUTO_ALLOW:
+                        return lvl_d1, rsn_d1
+                    lvl_d2, rsn_d2 = self._evaluate_drag_action(target_win, cat, win_title)
+                    if lvl_d2 != RiskLevel.AUTO_ALLOW:
+                        return lvl_d2, rsn_d2
+            return self._evaluate_click_action(tool_name, args, target_win, cat, win_title, ic)
 
         # --- 4. Point Click (`click_grid_cell`, `click_visual_target`, `computer_use.*click*`) ---
         if tool_name in {
@@ -1275,93 +1636,16 @@ class GuardrailEngine:
             "click_visual_target",
             "computer_use.click",
             "computer_use.double_click",
+            "computer_use.triple_click",
             "computer_use.right_click",
+            "computer_use.middle_click",
             "computer_use.click_at",
             "computer_use.mouse_click",
         }:
-            desc = " ".join(
-                str(x).strip()
-                for x in (
-                    args.get("target_description", ""),
-                    ic.get("detected_label", ""),
-                    args.get("intent", ""),
-                )
-                if x and str(x).strip()
-            ).strip()
+            return self._evaluate_click_action(tool_name, args, target_win, cat, win_title, ic)
 
-            if desc and _DONT_SAVE_CLICK_RE.search(desc):
-                return (
-                    RiskLevel.BLOCKED,
-                    "紅線攔截：跳出存檔詢問視窗時必須停住告知老闆，禁止自動點擊「不儲存」",
-                )
-            if desc and is_ldplayer_text(desc):
-                return RiskLevel.BLOCKED, "紅線攔截：完全禁止點擊雷電模擬器（LDPlayer）"
-            if desc and is_secret_or_password_text(desc):
-                return RiskLevel.BLOCKED, "紅線攔截：完全禁止點擊或讀取密碼與金鑰"
-
-            # Unidentified click target (e.g. `click_grid_cell` or raw coordinate click with no semantic label)
-            target_identified = bool(desc) and tool_name != "click_grid_cell"
-
-            if not target_identified:
-                # Rule A1.3 bullet 6: 點的位置認不出是什麼，而且目標在通訊、付款、檔案總管或編輯類程式：先問。其他程式直接做。
-                if cat in {
-                    TargetAppCategory.MESSAGING_OR_MAIL,
-                    TargetAppCategory.PAYMENT_OR_CHECKOUT,
-                    TargetAppCategory.FILE_MANAGER_OR_DESKTOP,
-                    TargetAppCategory.EDITOR_OR_OFFICE,
-                }:
-                    return (
-                        RiskLevel.CONFIRM_REQUIRED,
-                        f"在敏感視窗「{win_title}」點擊未辨識按鈕位置，為避免誤傳、誤刪或關閉未存檔文件，需先請您說「確認」",
-                    )
-                return RiskLevel.AUTO_ALLOW, "一般程式格線點擊，直接執行"
-
-            # Identified semantic click target (`click_visual_target` / `computer_use.click` with intent/label):
-            if _CLOSE_CLICK_LABEL_RE.search(desc):
-                return self.evaluate_window_close(
-                    target_win,
-                    is_resolved_real_window=bool(target_win.get("title") or target_win.get("process_name")),
-                )
-
-            if cat == TargetAppCategory.MESSAGING_OR_MAIL:
-                if _SEND_CLICK_LABEL_RE.search(desc) or not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
-                    return (
-                        RiskLevel.CONFIRM_REQUIRED,
-                        f"在通訊或郵件視窗「{win_title}」點擊「{desc}」，需先請您說「確認」",
-                    )
-
-            if cat == TargetAppCategory.PAYMENT_OR_CHECKOUT:
-                if _PAYMENT_CLICK_LABEL_RE.search(desc) or not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
-                    return (
-                        RiskLevel.CONFIRM_REQUIRED,
-                        f"在付款或結帳視窗「{win_title}」點擊「{desc}」，需先請您說「確認」",
-                    )
-
-            if cat == TargetAppCategory.FILE_MANAGER_OR_DESKTOP:
-                if _FILE_MUTATE_CLICK_LABEL_RE.search(desc) or not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
-                    return (
-                        RiskLevel.CONFIRM_REQUIRED,
-                        f"在檔案總管「{win_title}」點擊「{desc}」，需先請您說「確認」",
-                    )
-
-            if cat == TargetAppCategory.EDITOR_OR_OFFICE:
-                quote_check = self._check_quote_or_ledger_edit(target_win)
-                if quote_check is not None and not _SAFE_READONLY_CLICK_LABEL_RE.search(desc):
-                    return quote_check
-
-            # Global button intent fallback even if foreground window wasn't categorized yet
-            if _POWER_CLICK_LABEL_RE.search(desc):
-                return RiskLevel.CONFIRM_REQUIRED, f"點擊關機、重開機或登出按鈕「{desc}」，需先請您說「確認」"
-            if _SEND_CLICK_LABEL_RE.search(desc):
-                return RiskLevel.CONFIRM_REQUIRED, f"點擊傳送或寄出按鈕「{desc}」，需先請您說「確認」"
-            if _PAYMENT_CLICK_LABEL_RE.search(desc):
-                return RiskLevel.CONFIRM_REQUIRED, f"點擊付款或結帳按鈕「{desc}」，需先請您說「確認」"
-            if _FILE_MUTATE_CLICK_LABEL_RE.search(desc):
-                return RiskLevel.CONFIRM_REQUIRED, f"點擊刪除或搬移按鈕「{desc}」，需先請您說「確認」"
-
-            return RiskLevel.AUTO_ALLOW, "日常安全視覺點擊，直接執行"
-
-        return RiskLevel.AUTO_ALLOW, "日常安全操作，直接執行"
+        # Default-Ask fallback: any unknown input/GUI action MUST ask first rather than auto-allowing!
+        return RiskLevel.CONFIRM_REQUIRED, f"未列入安全白名單的輸入動作（{tool_name}），需先請您說「確認」"
 
     def assess_risk(
         self,
@@ -1472,7 +1756,6 @@ class GuardrailEngine:
                 lvl, rsn = self.evaluate_window_close(real_win, is_resolved_real_window=True)
                 return lvl, rsn, self._build_binding(real_win, must_match=True)
             if len(matched_wins) > 1:
-                # Multiple real windows match partial title: evaluate the strictest risk among matches
                 worst_lvl = RiskLevel.AUTO_ALLOW
                 worst_rsn = "一般視窗正常關閉（WM_CLOSE）"
                 worst_win = matched_wins[0]
@@ -1484,21 +1767,17 @@ class GuardrailEngine:
                         worst_lvl, worst_rsn, worst_win = lvl, rsn, mw
                 return worst_lvl, worst_rsn, self._build_binding(worst_win, must_match=True)
 
-            # No enumerated window matched `query`: fall back to active window only if query is empty
             if not query:
                 fg = self._get_active_window_info()
                 if fg:
                     lvl, rsn = self.evaluate_window_close(fg, is_resolved_real_window=True)
                     return lvl, rsn, self._build_binding(fg, must_match=True)
-            # Unresolved window string (e.g. "案場A" without enumerated windows) -> fail-safe evaluation!
             synthetic = {"title": query}
             lvl, rsn = self.evaluate_window_close(synthetic, is_resolved_real_window=False)
             return lvl, rsn, None
 
         if tool_name == "close_all_windows":
-            # `close_all_windows()` inspects each enumerated window dynamically, skips LDPlayer, closes only
-            # verified safe/saved windows, and registers an internal batch PendingApproval for unsaved ones.
-            return RiskLevel.AUTO_ALLOW, "批次檢視並安全關閉一般視窗（未存檔視窗將自動保留並集中詢問確認）", None
+            return RiskLevel.AUTO_ALLOW, "批次檢視並安全關閉一般視窗（未存檔或未辨識視窗將自動保留並集中詢問確認）", None
 
         # Scroll screen: block only on LDPlayer or Save Confirm Dialog
         if tool_name == "scroll_screen":
@@ -1510,13 +1789,20 @@ class GuardrailEngine:
                 return RiskLevel.BLOCKED, "畫面已出現存檔詢問視窗，已停住請老闆指示", None
             return RiskLevel.AUTO_ALLOW, "日常畫面捲動，直接執行", None
 
-        # Input actions (`voice_type_text`, `press_key_action`, `run_shortcut`, `click_*`, `drag_*`, `computer_use.*`)
+        # Input actions (`voice_type_text`, `press_key_action`, `key_down`, `key_up`, `hotkey`, `run_shortcut`,
+        # `mouse_down`, `mouse_up`, `move_mouse`, `click_*`, `drag_*`, `computer_use.*`)
         if (
             tool_name
             in {
                 "voice_type_text",
                 "press_key_action",
+                "key_down",
+                "key_up",
+                "hotkey",
                 "run_shortcut",
+                "mouse_down",
+                "mouse_up",
+                "move_mouse",
                 "click_grid_cell",
                 "drag_grid_cells",
                 "click_visual_target",
@@ -1525,7 +1811,6 @@ class GuardrailEngine:
         ):
             fg = self._get_active_window_info()
             lvl, rsn = self._evaluate_input_action_matrix(tool_name, args, fg, internal_context=internal_context)
-            # Honor Gemini Computer Use safety signal as additional tightening (never loosening!)
             ic = internal_context or {}
             safety_dec = ic.get("safety_decision")
             if safety_dec == "blocked":
@@ -1562,6 +1847,8 @@ class GuardrailEngine:
                 return RiskLevel.BLOCKED, "紅線攔截：完全禁止對密碼或金鑰執行視覺任務", None
             if _DONT_SAVE_CLICK_RE.search(goal) or fg_cat == TargetAppCategory.SAVE_CONFIRM_DIALOG:
                 return RiskLevel.BLOCKED, "紅線攔截：禁止自動處理存檔詢問或點選不儲存", None
+            if _GUI_GOAL_SHELL_RE.search(goal) or fg_cat == TargetAppCategory.TERMINAL_OR_SHELL:
+                return RiskLevel.CONFIRM_REQUIRED, "視覺任務涉及終端機、執行對話框或系統指令，需先請您說「確認」", None
             if _GUI_GOAL_SEND_RE.search(goal):
                 return RiskLevel.CONFIRM_REQUIRED, "視覺任務涉及傳送訊息、寄信或傳檔給他人，需先請您說「確認」", None
             if _GUI_GOAL_PAYMENT_RE.search(goal):

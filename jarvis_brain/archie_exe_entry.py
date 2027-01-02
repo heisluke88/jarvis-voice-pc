@@ -176,14 +176,14 @@ async def _run_one_end_to_end_iteration(iteration: int, base_tmp: Path) -> None:
     try:
         # 1. Config save + load_dotenv(override=True) hot reload
         test_env = iter_dir / ".env"
-        _save_env_key(test_env, f"AQ.test_key_old_{iteration:04d}")
+        _save_env_key(test_env, f"dummy_test_key_old_{iteration:04d}")
         cfg1 = JarvisConfig.from_env(test_env)
-        assert cfg1.gemini_api_key == f"AQ.test_key_old_{iteration:04d}"
+        assert cfg1.gemini_api_key == f"dummy_test_key_old_{iteration:04d}"
         assert cfg1.voice_name == "Charon" and cfg1.persona_style == "jarvis"
 
-        _save_env_key(test_env, f"AQ.test_key_new_{iteration:04d}")
+        _save_env_key(test_env, f"dummy_test_key_new_{iteration:04d}")
         cfg = JarvisConfig.from_env(test_env)
-        assert cfg.gemini_api_key == f"AQ.test_key_new_{iteration:04d}", "override=True failed"
+        assert cfg.gemini_api_key == f"dummy_test_key_new_{iteration:04d}", "override=True failed"
 
         cfg.hud_enabled = False
         cfg.wake_word_enabled = False

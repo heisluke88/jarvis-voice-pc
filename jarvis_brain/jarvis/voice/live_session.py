@@ -26,6 +26,7 @@ from typing import Any, Callable
 
 from jarvis.brain.billing import UsageLedger
 from jarvis.brain.guardrails import is_valid_confirm_utterance
+from jarvis.brain.honesty import audit_action_claims
 from jarvis.brain.memory import MemoryStore
 from jarvis.brain.persona import build_jarvis_system_prompt
 from jarvis.brain.privacy import DEFAULT_VAULT, PrivacyVault, redact_for_google
@@ -163,6 +164,8 @@ class JarvisLiveSession:
         self._waiting_local_drain_approval_id: str | None = None
         self._turn_enqueued_audio_bytes: int = 0
         self._latest_turn_usage_meta: Any | None = None
+        self._turn_completed_tools: list[str] = []
+        self.last_honesty_audit: Any | None = None
 
         # Mic-only confirmation provenance tracking
         self._recent_mic_non_echo_frames: int = 0
@@ -246,7 +249,18 @@ class JarvisLiveSession:
 
     def _on_router_action_event(self, payload: dict[str, Any]) -> None:
         phase = payload.get("phase")
-        if phase == "awaiting_confirmation":
+        if phase == "completed":
+            res = payload.get("result") or {}
+            inner = res.get("result") if isinstance(res, dict) else None
+            if (
+                isinstance(res, dict)
+                and res.get("status") == "ok"
+                and not (isinstance(inner, dict) and inner.get("ok") is False)
+            ):
+                tool_done = str(payload.get("tool", "") or "").strip()
+                if tool_done:
+                    self._turn_completed_tools.append(tool_done)
+        elif phase == "awaiting_confirmation":
             res = payload.get("result") or {}
             apr_id = res.get("approval_id")
             self._awaiting_prompt_approval_id = apr_id
@@ -411,8 +425,9 @@ class JarvisLiveSession:
             self._emit("action", {"phase": "completed", "tool": "emergency_stop_all", "result": res})
             return True
 
-        # New explicit user instruction clears any prior emergency-stop latch (B2)
+        # New explicit user instruction clears any prior emergency-stop latch (B2) and starts a fresh tool-audit turn (A5)
         self.router.reset_emergency_stop()
+        self._turn_completed_tools.clear()
 
         # Pre-check estimated turn budget BEFORE sending to Google (A3)
         est_in_usd = self.billing.estimate_usd(text_in_tokens=max(200, len(clean) * 2))
@@ -1059,7 +1074,13 @@ class JarvisLiveSession:
                 user_utt = self._flush_user_transcript_if_any()
                 if user_utt:
                     await self._check_user_utterance_hooks(session, user_utt)
-                self._flush_assistant_transcript_if_any()
+                spoken_asst = self._flush_assistant_transcript_if_any()
+                if spoken_asst:
+                    audit_res = audit_action_claims(spoken_asst, self._turn_completed_tools)
+                    self.last_honesty_audit = audit_res
+                    if not audit_res.honest:
+                        self._emit("honesty_warning", audit_res.to_dict())
+                self._turn_completed_tools.clear()
                 if self._speaking_turn_active:
                     self._speaking_turn_active = False
                     self._emit("speech_ended", {"turn_id": getattr(self.audio_io, "current_turn_id", 1)})

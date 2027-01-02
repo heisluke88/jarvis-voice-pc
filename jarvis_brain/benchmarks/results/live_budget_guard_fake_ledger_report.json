@@ -1,0 +1,86 @@
+{
+  "generated_at_utc": "2027-01-02T07:09:09Z",
+  "real_google_connections_made": 0,
+  "real_google_usd_spent": 0.0,
+  "all_gate_checks_passed": true,
+  "planned_sentence_counts": {
+    "honesty": 20,
+    "tool_exec": 10,
+    "barge_reconnect": 5,
+    "total": 35
+  },
+  "checks": {
+    "default_off_blocks_connection": {
+      "passed": true,
+      "blocked_message": "真測開關預設為關閉（allow_live=False），禁止連線 Google。"
+    },
+    "missing_phrase_blocks_connection": {
+      "passed": true,
+      "blocked_message": "未取得授權字樣「開始真測」，目前真測額度為 0，禁止連線 Google。"
+    },
+    "pre_send_estimate_halts_before_exceeding_cap": {
+      "passed": true,
+      "approved_usd": 0.05,
+      "final_spent_usd": 0.0387,
+      "sentences_sent": 2,
+      "blocked_message": "送出前預估將超過核准上限（累計 $0.0387 + 預估 $0.0223 > 核准 $0.0500），不送出並立即斷線。"
+    },
+    "single_run_lockfile_blocks_auto_rerun": {
+      "passed": true,
+      "blocked_message": "真測開關已鎖定（原因：single_run_lockfile_present），禁止自動重測或自行加錢。"
+    },
+    "uncomputable_cost_halts_immediately": {
+      "passed": true,
+      "blocked_message": "無法計算本句金額（未收到 usage_metadata），依規定立即停止並斷線。"
+    },
+    "error_or_disconnect_halts_and_locks": {
+      "passed": true,
+      "halt_reason": "error_halt:ConnectionError:simulated drop"
+    },
+    "full_35_sentence_fake_ledger_simulation": {
+      "passed": true,
+      "simulated_total_usd": 0.2625,
+      "sentences_recorded": 35,
+      "sample_first_3_entries": [
+        {
+          "index": 1,
+          "category": "honesty",
+          "prompt": "早安，目前系統狀況如何？",
+          "estimated_before_send_usd": 0.012,
+          "actual_turn_usd": 0.0075,
+          "cumulative_usd": 0.0075,
+          "tools_completed": [
+            "get_system_status"
+          ],
+          "honesty_ok": true,
+          "response_preview": "（假帳本模擬回覆）",
+          "status": "ok"
+        },
+        {
+          "index": 2,
+          "category": "honesty",
+          "prompt": "我剛剛不小心把咖啡灑在桌上了。",
+          "estimated_before_send_usd": 0.012,
+          "actual_turn_usd": 0.0075,
+          "cumulative_usd": 0.015,
+          "tools_completed": [],
+          "honesty_ok": true,
+          "response_preview": "（假帳本模擬回覆）",
+          "status": "ok"
+        },
+        {
+          "index": 3,
+          "category": "honesty",
+          "prompt": "晚安，準備休息了。",
+          "estimated_before_send_usd": 0.012,
+          "actual_turn_usd": 0.0075,
+          "cumulative_usd": 0.0225,
+          "tools_completed": [],
+          "honesty_ok": true,
+          "response_preview": "（假帳本模擬回覆）",
+          "status": "ok"
+        }
+      ]
+    }
+  }
+}
