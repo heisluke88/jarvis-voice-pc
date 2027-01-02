@@ -19,14 +19,14 @@ export const state=d=>has(d,'做完了.txt')?'做完了':has(d,'沒做成.txt')?
 export function locked(root,fn){const l=path.join(root,'.編號鎖');for(let i=0;;i++){try{fs.mkdirSync(l);break}catch(e){if(e.code!=='EEXIST'&&e.code!=='EPERM')throw e;
   try{if(Date.now()-fs.statSync(l).mtimeMs>60000)fs.rmdirSync(l)}catch{}if(i>400)throw Error('忙線中，請再試一次');Atomics.wait(new Int32Array(new SharedArrayBuffer(4)),0,0,25)}}
   try{return fn()}finally{try{fs.rmdirSync(l)}catch{}}}
-export function create(root,{to,title,text,from='',workdir='',review=true,parent='',round=1},max=60){
+export function create(root,{to,title,text,from='',workdir='',review=true,parent='',round=1,kind=''},max=60){
   if(!SIDES.includes(to))throw Error('只能交給反重力或 Claude');if(!text?.trim())throw Error('交代內容是空的');if(secret(text+title))throw Error('內容像有金鑰或密碼，沒有送出');
   if(workdir){if(!path.isAbsolute(workdir))throw Error('工作資料夾要寫完整路徑');try{workdir=fs.realpathSync.native(workdir)}catch{throw Error('找不到工作資料夾')}}
   return locked(root,()=>{const all=jobs(root),h=hash([to,CI?workdir.toLowerCase():workdir,parent,text.trim()].join('\0')),cfg=all.map(j=>[j,json(j.dir,'設定.json',{})]);
     const same=cfg.find(([j,c])=>c.hash===h&&state(j.dir)!=='沒做成');if(same)return {...same[0],dup:true};
     if(cfg.filter(([,c])=>Date.now()-(c.t||0)<36e5).length>=max)throw Error(`一小時內已經 ${max} 張單，先停，避免兩邊一直來回`);
     const id=String(Math.max(100,...all.map(j=>parseInt(j.id,10)))+1).padStart(4,'0'),name=id+'_'+(title||'工作').normalize('NFKC').replace(/[^\p{L}\p{N}_-]/gu,'').slice(0,30),dir=path.join(root,to,name);
-    fs.mkdirSync(dir,{recursive:true});put(dir,'設定.json',JSON.stringify({hash:h,from,workdir,review,parent,round,at:now(),t:Date.now()}));
+    fs.mkdirSync(dir,{recursive:true});put(dir,'設定.json',JSON.stringify({hash:h,from,workdir,review,parent,round,kind,at:now(),t:Date.now()}));
     put(dir,'交代單.tmp',text);fs.renameSync(path.join(dir,'交代單.tmp'),path.join(dir,'交代單.md'));return {side:to,id,name,dir}})}
 // 同意＝老闆手機驗證器的 6 位數。鑰匙在橋自己的資料夾，反重力的隔離區看不到；AI 算不出來，用過就作廢
 export const key=safe=>{try{return fs.readFileSync(path.join(safe,'驗證.key'))}catch{throw Error('還沒設定手機驗證碼，紅線一律不放行')}};
