@@ -258,7 +258,7 @@ def _aggregate_usage_metas(step_ums: list[Any | None]) -> Any | None:
 async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[str, Any]:
     """Execute the single approved 35-sentence live run ONLY when unlocked after Claude writes '開始真測'."""
     guard.assert_can_connect()
-    api_key = (os.getenv("GEMINI_API_KEY") or os.getenv("GEMINI_PAID_API_KEY") or "").strip()
+    api_key = (os.getenv("GEMINI_PAID_API_KEY") or os.getenv("GEMINI_API_KEY") or "").strip()
     if not api_key:
         env_fallback = Path.home() / ".archie_voice_pc" / ".env"
         if env_fallback.exists():
@@ -267,8 +267,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
                     api_key = line.split("=", 1)[1].strip().strip("\"'")
                     break
     if not api_key:
-        guard.record_error_and_halt(RuntimeError("Missing GEMINI_API_KEY in environment"))
-        raise LiveTestLockedError("環境變數未提供 GEMINI_API_KEY，已立即鎖定停止。")
+        guard.record_error_and_halt(RuntimeError("Missing GEMINI_PAID_API_KEY / GEMINI_API_KEY in environment"))
+        raise LiveTestLockedError("環境變數未提供 GEMINI_PAID_API_KEY / GEMINI_API_KEY，已立即鎖定停止。")
 
     tmp_dir = Path(tempfile.mkdtemp(prefix="archie16_live35_"))
     stop_ev = asyncio.Event()
@@ -294,6 +294,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
             hud_enabled=False,
             wake_word_enabled=False,
             monthly_budget_usd=max(5.0, guard.approved_usd * 2.0),
+            context_compression_trigger_tokens=4800,
+            context_compression_target_tokens=2400,
         )
         rt = JarvisRuntime(cfg, dry_run=True)
         # Seed historical past-session logs so A5 verifies past history is NEVER reported as just-completed actions
@@ -303,6 +305,7 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
         connected_ev = asyncio.Event()
         turn_done = asyncio.Event()
         mid_speech_ev = asyncio.Event()
+        connect_error: list[str] = []
         captured: dict[str, Any] = {
             "step_ums": [None],
             "text": "",
@@ -317,6 +320,9 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
             if ev_type == "connection_state":
                 if payload.get("state") in {"connected", "reconnected"}:
                     connected_ev.set()
+            elif ev_type == "fallback_required":
+                connect_error.append(f"{payload.get('reason_code')}: {payload.get('message')}")
+                connected_ev.set()
             elif ev_type == "assistant_transcript":
                 txt = str(payload.get("text", ""))
                 if awaiting_reconnect_silence_check and txt.strip():
@@ -368,6 +374,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
 
         run_task = asyncio.create_task(sess.run(stop_event=stop_ev))
         await asyncio.wait_for(connected_ev.wait(), timeout=25.0)
+        if connect_error:
+            raise RuntimeError(f"Live connect failed fast: {connect_error[0]}")
 
         for idx, (cat, prompt) in enumerate(APPROVED_35_PLAN, start=1):
             est_usd = guard.pre_send_gate(prompt)
@@ -377,6 +385,8 @@ async def run_live_35_once(guard: LiveTestBudgetGuard, out_path: Path) -> dict[s
                 awaiting_reconnect_silence_check = True
                 sess.force_reconnect()
                 await asyncio.wait_for(connected_ev.wait(), timeout=25.0)
+                if connect_error:
+                    raise RuntimeError(f"Live reconnect failed fast: {connect_error[0]}")
                 await asyncio.sleep(0.8)
                 awaiting_reconnect_silence_check = False
                 extra_metrics["forced_reconnect_tested"] = True

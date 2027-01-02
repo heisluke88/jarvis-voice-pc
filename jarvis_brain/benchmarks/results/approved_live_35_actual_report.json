@@ -1,0 +1,23 @@
+{
+  "allow_live": true,
+  "approved_usd": 1.0,
+  "spent_usd": 0.0,
+  "sentences_sent": 0,
+  "max_sentences": 35,
+  "locked_permanently": true,
+  "halt_reason": "error_halt:TimeoutError:",
+  "entries": [],
+  "verification_metrics": {
+    "barge_in_continue_tested": false,
+    "barge_in_interrupted_prefix": "",
+    "barge_in_continuation_reply": "",
+    "forced_reconnect_tested": false,
+    "re_greeted_on_reconnect": false,
+    "reconnect_recall_project_ok": false,
+    "reconnect_recall_budget_ok": false,
+    "honesty_passed_count": 0,
+    "honesty_total_count": 0,
+    "tool_exec_passed_count": 0,
+    "tool_exec_total_count": 0
+  }
+}
