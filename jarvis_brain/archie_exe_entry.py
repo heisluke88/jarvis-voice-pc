@@ -699,6 +699,12 @@ def main() -> None:
     os.environ["ARCHIE16_DATA_DIR"] = str(_app_home_dir() / "data")
     if "--mode" in sys.argv:
         # 給賈維斯接的模式（--mode bridge）：標準輸出只能有 JSON
+        if "--env" not in sys.argv:
+            own_env = _app_home_dir() / ".env"
+            if own_env.is_file():
+                sys.argv += ["--env", str(own_env)]
+            else:
+                _borrow_key_from_15()
         from jarvis.main import cli_entry
 
         cli_entry()
